@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import time
 
 from . import antigravity, claude, codex, cursor
@@ -26,32 +27,47 @@ def merge_sessions(found: list[AgentSession], acks: dict[str, float] | None = No
     acks = acks or {}
     now = time.time()
     # herdr 안의 세션은 herdr 의 읽음 표시를 따른다 (unread = herdr 화면의 done, read = idle)
-    herdr_status = _herdr.statuses(found)
+    # _module_sessions 에 재사용되는 원본 객체를 덮어쓰지 않도록 복사해서 사용한다.
+    items = [copy.copy(s) for s in found]
+    herdr_status = _herdr.statuses(items)
     herdr_active = herdr_status is not None
-    for s in found:
-        if s.state != "done":
-            continue
+    for s in items:
         acked = s.mtime <= acks.get(s.key, 0.0)
-        st = herdr_status.get(s.key)
-        if st == "error":
-            s.state = "needs_input"
-        elif st == "closed":
-            s.seen = True
-        elif st == "unread":
-            s.seen = acked
-        elif st == "idle":
-            # 덱에서 확인한 기록(acks)을 Herdr의 idle 상태가 덮어쓰지 않는다.
-            s.seen = s.seen or acked
-        elif st and st not in ("read", "closed"):
-            # Herdr가 작업 중으로 보는 세션은 DB의 오래된 done 상태보다 우선한다.
-            s.state = "running"
-            s.seen = False
-        elif st == "read" or acked or s.mtime <= baseline:
-            s.seen = True
+        st = herdr_status.get(s.key) if herdr_active else None
+        if s.state == "done":
+            if st == "error":
+                s.state = "needs_input"
+                s.seen = False
+            elif st == "closed":
+                s.seen = True
+            elif st == "unread":
+                s.seen = acked
+            elif st == "idle":
+                s.seen = True
+            elif st in ("working", "running", "busy", "thinking"):
+                # Herdr가 작업 중으로 보는 세션은 DB의 오래된 done 상태보다 우선한다.
+                s.state = "running"
+                s.seen = False
+            elif st == "read" or acked or s.mtime <= baseline:
+                s.seen = True
+        elif herdr_active and st is not None:
+            # DB가 running/needs_input 이어도 Herdr의 실제 상태를 우선한다.
+            if st == "closed":
+                s.state = "done"
+                s.seen = True
+            elif st in ("idle", "read"):
+                s.state = "done"
+                s.seen = True
+            elif st == "unread":
+                s.state = "done"
+                s.seen = acked
+            elif st == "error":
+                s.state = "needs_input"
+                s.seen = False
 
     out = []
     latest: dict[str, AgentSession] = {}  # 에이전트별 가장 최근 세션
-    for s in found:
+    for s in items:
         if herdr_active and s.agent in ("claude", "codex", "agy") and s.key not in herdr_status:
             continue
         if s.agent not in latest or s.mtime > latest[s.agent].mtime:

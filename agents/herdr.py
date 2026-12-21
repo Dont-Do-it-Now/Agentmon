@@ -29,7 +29,7 @@ _NO_WINDOW = 0x08000000
 # agentmon KEY → herdr의 agent 이름
 _AGENT_TYPE = {"claude": "claude-code", "codex": "codex", "agy": "antigravity"}
 
-_LS_TTL = 3    # 터미널 목록·상태 캐시 (세션 갱신 주기 2초)
+_LS_TTL = 2    # 터미널 목록·상태 캐시 (세션 갱신 주기 2초)
 _GET_TTL = 10  # 터미널 상세(pid·제목) 캐시
 _ls_cache: tuple[float, list[dict]] = (0.0, [])
 _get_cache: dict[str, tuple[float, dict]] = {}
@@ -64,9 +64,13 @@ def _terminals(fresh: bool = False) -> list[dict]:
         if t.get("agent") not in (*_AGENT_TYPE.values(), "powershell.exe"):
             continue
         hit = _get_cache.get(t["address"])
-        # 완료 터미널도 캐시한다. 매번 hc get을 호출하면 세션 갱신 루프가 막힌다.
-        # 포커스 이동(fresh=True) 시에는 즉시 다시 읽는다.
-        if fresh or not hit or now - hit[0] > _GET_TTL:
+        # done 상태에서는 labels["herdr.seen"] 이 바뀔 수 있으므로 즉시 다시 조회해
+        # 사용자가 Herdr에서 확인한 직후 덱에서도 바로 사라지게 한다.
+        need_get = fresh or not hit or (
+            t.get("state") != "finished"
+            and (t.get("status") == "done" or now - hit[0] > _GET_TTL)
+        )
+        if need_get:
             hit = _get_cache[t["address"]] = (now, _hc("get", t["address"]))
         d = hit[1]
         seen = int((d.get("labels") or {}).get("herdr.seen", -1))

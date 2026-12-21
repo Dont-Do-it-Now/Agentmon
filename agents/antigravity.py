@@ -282,7 +282,7 @@ def current_model() -> str:
 
 def sessions() -> list[AgentSession]:
     global _sessions_cache
-    if time.monotonic() - _sessions_cache[0] < 30:
+    if time.monotonic() - _sessions_cache[0] < 2:
         return _sessions_cache[1]
     by_id: dict[str, AgentSession] = {}
     for s in _cli_sessions():

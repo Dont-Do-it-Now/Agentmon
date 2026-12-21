@@ -133,8 +133,6 @@ def sessions() -> list[AgentSession]:
     global _sessions_cache, _sessions_cache_marker, _sessions_cache_at
     alive = _alive()
     now = time.time()
-    if time.monotonic() - _sessions_cache_at < 30:
-        return _sessions_cache
     try:
         marker = tuple((os.stat(path).st_mtime_ns, os.stat(path).st_size)
                        for path in (STATE_DB, HISTORY_DB))
