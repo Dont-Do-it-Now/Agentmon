@@ -110,6 +110,7 @@ class Button:
     loading_target: int = 0
     loading_facing: int = 1
     loading_mouth_phase: int = 0
+    loading_pos: float = 0.5
     loading_char: str = ""
     loading_eaten: tuple[int, ...] = ()
 
@@ -293,22 +294,26 @@ def _render_stats(d: ImageDraw.ImageDraw, btn: Button) -> None:
 
 
 def _render_loading(d: ImageDraw.ImageDraw, btn: Button) -> None:
-    """빈 세션 페이지에 표시하는 픽맨 로딩 애니메이션."""
+    """빈 세션 페이지에 표시하는 픽맨 로딩 애니메이션 (타일 간 연속 이동)."""
     text_font = ImageFont.truetype(BOLD_PATH, 30)
     if btn.loading_char and btn.loading_index not in btn.loading_eaten:
         d.text((ICON / 2, 104), btn.loading_char,
                font=text_font, fill="#a9b1d6", anchor="mm")
-    if btn.loading_phase != btn.loading_index:
+    # 현재 타일뿐 아니라 경계를 건너는 인접 타일에도 픽맨을 그려 끊김을 줄인다.
+    delta = btn.loading_phase - btn.loading_index
+    if abs(delta) > 1:
         return
-    x, y = ICON / 2, 104
     radius = 48
+    x = (btn.loading_pos + delta) * ICON
+    y = 104
+    if x + radius < 0 or x - radius > ICON:
+        return
+    # 입 각도: 0~3 단계를 부드럽게 왕복 (0=닫힘, 2=최대 열림)
+    half_angle = (8, 28, 46, 28)[btn.loading_mouth_phase % 4]
     if btn.loading_facing > 0:
-        shapes = ((35, 325), (2, 358), (50, 310))
+        start, end = half_angle, 360 - half_angle
     else:
-        shapes = ((215, 145), (182, 178), (203, 157))
-    # 글자 타일에서는 두 번 씹고, 빈 타일에서는 입을 크게 연다.
-    bite = btn.loading_mouth_phase % 4
-    start, end = shapes[0] if not btn.loading_char else shapes[(0, 1, 2, 1)[bite]]
+        start, end = 180 + half_angle, 180 - half_angle
     d.pieslice((x - radius, y - radius, x + radius, y + radius),
                start, end, fill="#f6c945", outline="#d3a62a", width=4)
     eye_x = x + (radius * 0.28 if btn.loading_facing > 0 else -radius * 0.28)
@@ -430,7 +435,12 @@ class D200:
         self._write_queue: queue.Queue[list[bytes]] = queue.Queue(maxsize=32)
         self._write_started_at = 0.0
         self._write_in_flight = False
-        self._writer = threading.Thread(target=self._write_loop, name="agentmon-d200-writer", daemon=True)
+        self._writer = threading.Thread(
+            target=self._write_loop,
+            args=(self.dev, self._lock, self._stop, self._write_queue),
+            name="agentmon-d200-writer",
+            daemon=True,
+        )
         self._writer.start()
         self._small = "1|0|0|00:00:00|0"
         self._last_buttons: tuple[int, bytes] | None = None
@@ -460,26 +470,30 @@ class D200:
             except queue.Full:
                 pass
 
-    def _write_loop(self) -> None:
-        stop = self._stop
+    def _write_loop(self, dev, lock: threading.Lock, stop: threading.Event,
+                    write_queue: queue.Queue[list[bytes]]) -> None:
         while not stop.is_set():
             try:
-                packets = self._write_queue.get(timeout=0.5)
+                packets = write_queue.get(timeout=0.5)
             except queue.Empty:
                 continue
-            self._write_started_at = time.monotonic()
-            self._write_in_flight = True
+            if stop is self._stop:
+                self._write_started_at = time.monotonic()
+                self._write_in_flight = True
             try:
-                with self._lock:
+                with lock:
                     for p in packets:
-                        self.dev.write(b"\x00" + p)
+                        if stop.is_set():
+                            return
+                        dev.write(b"\x00" + p)
             except (OSError, ValueError):
                 if stop is self._stop:
                     self.disconnected.set()
                 stop.set()
                 return
             finally:
-                self._write_in_flight = False
+                if stop is self._stop:
+                    self._write_in_flight = False
 
     def write_stalled(self) -> bool:
         """USB 쓰기가 장시간 끝나지 않아 화면이 고정된 상태인지 반환한다."""
@@ -492,12 +506,13 @@ class D200:
         """현재 프로세스 안에서 정지한 HID 핸들을 닫고 D200을 다시 연결한다."""
         old_stop = self._stop
         old_dev = self.dev
+        old_writer = self._writer
         old_stop.set()
         try:
             old_dev.close()
         except (OSError, ValueError):
             pass
-        self._writer.join(0.5)
+        old_writer.join(0.5)
 
         try:
             new_dev = self._open_device()
@@ -506,13 +521,19 @@ class D200:
             return False
 
         self.dev = new_dev
+        self._lock = threading.Lock()
         self._stop = threading.Event()
         self.disconnected.clear()
         self._write_queue = queue.Queue(maxsize=32)
         self._write_started_at = 0.0
         self._write_in_flight = False
         self._last_buttons = None
-        self._writer = threading.Thread(target=self._write_loop, name="agentmon-d200-writer", daemon=True)
+        self._writer = threading.Thread(
+            target=self._write_loop,
+            args=(self.dev, self._lock, self._stop, self._write_queue),
+            name="agentmon-d200-writer",
+            daemon=True,
+        )
         self._writer.start()
         self.start()
         return True
@@ -555,11 +576,10 @@ class D200:
         elif cmd == IN_DEVICE_INFO and self.on_info:
             self.on_info(data.split(b"\x00")[0].decode("ascii", "replace"))
 
-    def _read_loop(self) -> None:
-        stop = self._stop
+    def _read_loop(self, dev, stop: threading.Event) -> None:
         while not stop.is_set():
             try:
-                r = self.dev.read(PACKET, 100)
+                r = dev.read(PACKET, 100)
             except (OSError, ValueError):
                 if stop is self._stop:
                     self.disconnected.set()
@@ -568,15 +588,20 @@ class D200:
             if r:
                 self._parse(bytes(r))
 
-    def _keepalive_loop(self) -> None:
-        stop = self._stop
+    def _keepalive_loop(self, stop: threading.Event) -> None:
         while not stop.wait(5):
+            if stop is not self._stop:
+                return
             mode = int(self._small.split("|")[0])
             self.set_small_window(mode)
 
     def start(self) -> None:
-        threading.Thread(target=self._read_loop, daemon=True).start()
-        threading.Thread(target=self._keepalive_loop, daemon=True).start()
+        threading.Thread(
+            target=self._read_loop, args=(self.dev, self._stop), daemon=True
+        ).start()
+        threading.Thread(
+            target=self._keepalive_loop, args=(self._stop,), daemon=True
+        ).start()
 
     def close(self) -> None:
         self._stop.set()

@@ -35,6 +35,7 @@ from loading import PacmanLoading
 BASE = os.path.dirname(os.path.abspath(__file__))
 SESSION_SEC = 2   # 세션 상태 갱신 주기
 ANIMATION_SEC = 0.2
+BLINK_SEC = 1.0   # 미확인 완료 타일 깜박임 주기
 USAGE_SEC = 60    # 한도 갱신 주기
 BRIGHTNESS = 80
 SESSIONS_PER_PAGE = 9
@@ -538,20 +539,24 @@ class Dashboard:
                       None if s.context is None else round(s.context, 2),
                       "" if s.is_running or s.needs_attention or s.is_waiting else s.age_text) for s in visible))
         if sig == self._sig:
+            partial_updates: dict[int, Button] = {}
             stats_sig = (round(cpu), round(memory))
             if stats_sig != getattr(self, "_stats_sig", None):
                 self._stats_sig = stats_sig
-                self.deck.set_buttons({NEXT_BUTTON: Button(
+                partial_updates[NEXT_BUTTON] = Button(
                     title="→", stats=[("CPU", f"{cpu:.0f}%"), ("MEM", f"{memory:.0f}%")],
                     sub=f"{self.page + 1}/{self.total_session_pages}",
                     bg="#1a1b26" if self.total_session_pages > 1 else "#0c0d14",
                     fg="#ffffff" if self.total_session_pages > 1 else "#a9b1d6",
-                )}, partial=True)
-            # 내용은 그대로: 미확인 완료 타일만 부분 갱신으로 깜박인다
-            blink = {i: _session_button(s, self.blink_on)
-                     for i, s in enumerate(visible) if s.needs_attention or s.is_waiting}
-            if blink:
-                self.deck.set_buttons(blink, partial=True)
+                )
+            # 내용은 그대로: 미확인 완료 타일만 깜박임 상태가 바뀔 때 부분 갱신한다
+            if self.blink_on != getattr(self, "_last_blink_on", None):
+                self._last_blink_on = self.blink_on
+                for i, s in enumerate(visible):
+                    if s.needs_attention or s.is_waiting:
+                        partial_updates[i] = _session_button(s, self.blink_on)
+            if partial_updates:
+                self.deck.set_buttons(partial_updates, partial=True)
             return
         loading_only = (
             self._sig is not None
@@ -560,18 +565,31 @@ class Dashboard:
             and sig[8:] == self._sig[8:]
         )
         previous_loading = self._sig[7] if self._sig is not None else None
+        previous_stats_sig = getattr(self, "_stats_sig", None)
+        stats_sig = (round(cpu), round(memory))
         self._sig = sig
-        self._stats_sig = (round(cpu), round(memory))
+        self._stats_sig = stats_sig
+        self._last_blink_on = self.blink_on
         METRICS.add("render.after_signature")
 
         if loading_only:
-            changed = {self.loading.index}
+            changed = {self.loading.index - 1, self.loading.index, self.loading.index + 1}
             if previous_loading is not None:
-                changed.add(previous_loading[0])
-            self.deck.set_buttons(
-                {i: self.loading.button(i) for i in changed if 0 <= i < SESSIONS_PER_PAGE},
-                partial=True,
-            )
+                prev_idx = previous_loading[0]
+                changed.update((prev_idx - 1, prev_idx, prev_idx + 1))
+            partial_updates = {
+                i: self.loading.button(i) for i in changed if 0 <= i < SESSIONS_PER_PAGE
+            }
+            if stats_sig != previous_stats_sig:
+                pages = self.total_session_pages
+                partial_updates[NEXT_BUTTON] = Button(
+                    title="→",
+                    stats=[("CPU", f"{cpu:.0f}%"), ("MEM", f"{memory:.0f}%")],
+                    sub=f"{self.page + 1}/{pages}",
+                    bg="#1a1b26" if pages > 1 else "#0c0d14",
+                    fg="#ffffff" if pages > 1 else "#a9b1d6",
+                )
+            self.deck.set_buttons(partial_updates, partial=True)
             return
 
         body: dict[int, Button] = {}
@@ -666,17 +684,24 @@ class Dashboard:
                 _log_event(f"D200 쓰기 {WRITE_STALL_SEC:.0f}초 이상 정지, 내부 재연결 시작")
                 if self.deck.reconnect():
                     _log_event("D200 내부 재연결 완료")
+                    self.deck.set_brightness(BRIGHTNESS)
+                    self.deck.set_small_window(mode=SMALL_BACKGROUND)
                     self._sig = None
                     self._stats_sig = None
+                    self._last_blink_on = None
                     self.request_render()
                 else:
                     _log_event("D200 내부 재연결 실패")
                     break
             if tick % int(SESSION_SEC / ANIMATION_SEC) == 0:
                 self.fetch_sessions()
-            self.loading.tick(not self.sessions)
-            self.blink_on = not self.blink_on
-            self.request_render()
+            loading_changed = not self.sessions
+            self.loading.tick(loading_changed)
+            blink_changed = tick % int(BLINK_SEC / ANIMATION_SEC) == 0
+            if blink_changed:
+                self.blink_on = not self.blink_on
+            if loading_changed or blink_changed or tick % int(SESSION_SEC / ANIMATION_SEC) == 0:
+                self.request_render()
             self._performance_tick()
             now = time.monotonic()
             if now - self._runtime_last >= 10:
