@@ -16,8 +16,11 @@ import string
 import threading
 import time
 import zipfile
+import queue
 from dataclasses import dataclass
 from typing import Callable
+
+from agents.metrics import METRICS
 
 import hid
 from PIL import Image, ImageDraw, ImageFont
@@ -25,6 +28,7 @@ from PIL import Image, ImageDraw, ImageFont
 VID, PID = 0x2207, 0x0019
 PACKET = 1024
 HEADER = 8
+WRITE_STALL_SEC = 10.0
 COLS, ROWS = 5, 3
 BUTTON_COUNT = 13  # 5 + 5 + 3, 마지막 줄 3_2~4_2 는 작은 창(458x196)
 ICON = 196
@@ -99,6 +103,15 @@ class Button:
     track: str = "#3a3a4a"    # 세션 타일: 컨텍스트 바 바탕색
     agent: str = ""           # 한도 타일: 에이전트 로고 아이콘 ("claude"|"codex"|"agy")
     status_icon: str = ""     # 상태 타일용 직접 그린 아이콘 ("quota" 등)
+    stats: list[tuple[str, str]] | None = None  # 시스템 상태 타일: (라벨, 값)
+    loading: bool = False      # 세션이 없을 때 로딩 애니메이션
+    loading_phase: int = 0
+    loading_index: int = 0
+    loading_target: int = 0
+    loading_facing: int = 1
+    loading_mouth_phase: int = 0
+    loading_char: str = ""
+    loading_eaten: tuple[int, ...] = ()
 
 
 def _draw_agent_icon(d: ImageDraw.ImageDraw, agent: str, cx: float, cy: float, r: float, color: str) -> None:
@@ -201,11 +214,10 @@ def _render_session(d: ImageDraw.ImageDraw, btn: Button) -> None:
 
 
 def _render_bars(d: ImageDraw.ImageDraw, btn: Button) -> None:
-    tiny = ImageFont.truetype(FONT_PATH, 22)
-    lab = ImageFont.truetype(FONT_PATH, 19)
+    lab = ImageFont.truetype(FONT_PATH, 18 if btn.agent else 19)
     if btn.agent:
         # 왼쪽 아이콘 + 오른쪽 텍스트
-        icon_size, ix, iy = 54, 10, 10
+        icon_size, ix, iy = 42, 10, 6
         icon_img = _load_agent_icon(btn.agent, icon_size)
         if icon_img is not None:
             d._image.paste(icon_img, (ix, iy), mask=icon_img.split()[3])  # type: ignore[attr-defined]
@@ -215,30 +227,93 @@ def _render_bars(d: ImageDraw.ImageDraw, btn: Button) -> None:
         text_x = ix + icon_size + 8
         if btn.header:
             d.text((text_x, iy + icon_size // 2), btn.header,
-                   font=_fit(d, btn.header, 22, ICON - text_x - 10), fill=btn.accent or btn.fg, anchor="lm")
+                   font=_fit(d, btn.header, 21, ICON - text_x - 10, BOLD_PATH), fill=btn.accent or btn.fg, anchor="lm")
     elif btn.header:
         d.text((ICON / 2, 24), btn.header, font=_fit(d, btn.header, 22, ICON - 20), fill=btn.accent or btn.fg, anchor="mm")
     if btn.title:
-        big = ImageFont.truetype(FONT_PATH, 46 if len(btn.title) <= 4 else 34)
-        title_y = 102 if btn.agent else 70
-        d.text((ICON / 2, title_y), btn.title, font=big, fill=btn.fg, anchor="mm")
-        y, step = (138 if btn.agent else 112), 26
+        title_lines = btn.title.splitlines()
+        if btn.agent and len(title_lines) == 2:
+            label_font = ImageFont.truetype(FONT_PATH, 16)
+            value_font = ImageFont.truetype(BOLD_PATH, 32)
+            parts = [title.split(" ", 1) for title in title_lines]
+            for center, (label, value) in zip((ICON * 0.24, ICON * 0.76), parts):
+                gap = 4
+                label_w = d.textlength(label, font=label_font)
+                value_w = d.textlength(value, font=value_font)
+                start = center - (label_w + gap + value_w) / 2
+                d.text((start, 70), label, font=label_font,
+                       fill="#a9b1d6", anchor="lm")
+                d.text((start + label_w + gap, 70), value, font=value_font,
+                       fill=btn.fg, anchor="lm")
+            d.line((98, 61, 98, 79), fill="#8aadf4", width=2)
+            y, step, bar_h = 104, 24, 12
+        else:
+            big_size = (38 if len(btn.title) <= 4 else 30) if btn.agent else (46 if len(btn.title) <= 4 else 34)
+            big = ImageFont.truetype(BOLD_PATH if btn.agent else FONT_PATH, big_size)
+            d.text((ICON / 2, 70), btn.title, font=big, fill=btn.fg, anchor="mm")
+            y, step, bar_h = (104, 24, 12) if btn.agent else (112, 26, 14)
     else:
-        y, step = 54, 36
+        y, step, bar_h = 54, 36, 14
     label_w = max((d.textlength(b[0], font=lab) for b in btn.bars or []), default=0)
     for bar in btn.bars or []:
         label, ratio, color = bar[:3]
         value = bar[3] if len(bar) > 3 else None
-        d.text((12, y + 7), label, font=lab, fill="#a9b1d6", anchor="lm")
+        d.text((12, y + bar_h / 2), label, font=lab, fill="#a9b1d6", anchor="lm")
         x0, x1 = int(12 + label_w + 8), ICON - (68 if value else 14)
-        d.rounded_rectangle((x0, y, x1, y + 14), 7, fill="#3a3a4a")
+        bg_rgb = tuple(int(btn.bg[i:i + 2], 16) for i in (1, 3, 5))
+        accent = btn.accent or btn.fg
+        accent_rgb = tuple(int(accent[i:i + 2], 16) for i in (1, 3, 5))
+        track = tuple(round(bg * 0.65 + fg * 0.35) for bg, fg in zip(bg_rgb, accent_rgb))
+        d.rounded_rectangle((x0, y, x1, y + bar_h), bar_h // 2, fill=track)
         if ratio is not None and ratio > 0:
-            d.rounded_rectangle((x0, y, x0 + (x1 - x0) * min(1.0, ratio), y + 14), 7, fill=color)
+            d.rounded_rectangle((x0, y, x0 + (x1 - x0) * min(1.0, ratio), y + bar_h), bar_h // 2, fill=color)
         if value:
-            d.text((ICON - 10, y + 7), value, font=lab, fill="#c0caf5", anchor="rm")
+            d.text((ICON - 10, y + bar_h / 2), value, font=lab, fill="#c0caf5", anchor="rm")
         y += step
     if btn.sub:
-        d.text((ICON / 2, min(y + 10, ICON - 16)), btn.sub, font=lab, fill="#a9b1d6", anchor="mm")
+        sub_y = 169 if btn.agent else min(y + 10, ICON - 16)
+        sub_path = BOLD_PATH if btn.agent else FONT_PATH
+        sub_font = _fit(d, btn.sub, 19, ICON - 12, sub_path)
+        d.text((ICON / 2, sub_y), _clip(d, btn.sub, sub_font, ICON - 12),
+               font=sub_font, fill="#ffffff" if btn.agent else "#a9b1d6", anchor="mm")
+
+
+def _render_stats(d: ImageDraw.ImageDraw, btn: Button) -> None:
+    """CPU·메모리 상태 타일: 두 줄의 큰 수치와 하단 페이지 이동."""
+    label_font = ImageFont.truetype(FONT_PATH, 22)
+    value_font = ImageFont.truetype(BOLD_PATH, 40)
+    for y, (label, value) in zip((43, 91), btn.stats or []):
+        d.text((14, y), label, font=label_font, fill="#a9b1d6", anchor="lm")
+        d.text((182, y), value, font=value_font, fill="#ffffff", anchor="rm")
+    d.text((ICON / 2, 143), btn.title, font=ImageFont.truetype(BOLD_PATH, 34),
+           fill=btn.fg, anchor="mm")
+    if btn.sub:
+        d.text((ICON / 2, 180), btn.sub, font=ImageFont.truetype(FONT_PATH, 20),
+               fill=btn.fg, anchor="mm")
+
+
+def _render_loading(d: ImageDraw.ImageDraw, btn: Button) -> None:
+    """빈 세션 페이지에 표시하는 픽맨 로딩 애니메이션."""
+    text_font = ImageFont.truetype(BOLD_PATH, 30)
+    if btn.loading_char and btn.loading_index not in btn.loading_eaten:
+        d.text((ICON / 2, 104), btn.loading_char,
+               font=text_font, fill="#a9b1d6", anchor="mm")
+    if btn.loading_phase != btn.loading_index:
+        return
+    x, y = ICON / 2, 104
+    radius = 48
+    if btn.loading_facing > 0:
+        shapes = ((35, 325), (2, 358), (50, 310))
+    else:
+        shapes = ((215, 145), (182, 178), (203, 157))
+    # 글자 타일에서는 두 번 씹고, 빈 타일에서는 입을 크게 연다.
+    bite = btn.loading_mouth_phase % 4
+    start, end = shapes[0] if not btn.loading_char else shapes[(0, 1, 2, 1)[bite]]
+    d.pieslice((x - radius, y - radius, x + radius, y + radius),
+               start, end, fill="#f6c945", outline="#d3a62a", width=4)
+    eye_x = x + (radius * 0.28 if btn.loading_facing > 0 else -radius * 0.28)
+    d.ellipse((eye_x - 5, y - radius * 0.55, eye_x + 5,
+               y - radius * 0.38), fill="#14151c")
 
 
 def render_icon(btn: Button) -> bytes:
@@ -249,10 +324,20 @@ def render_icon(btn: Button) -> bytes:
     if btn.fill is not None and btn.fill > 0:
         top = int(ICON * (1 - min(1.0, btn.fill)))
         d.rectangle((0, top, ICON, ICON), fill=btn.fill_color)
+    if btn.loading:
+        _render_loading(d, btn)
+        buf = io.BytesIO()
+        img.save(buf, "PNG")
+        return buf.getvalue()
     if btn.border:
         d.rounded_rectangle((2, 2, ICON - 3, ICON - 3), 18, outline=btn.border, width=5)
     if btn.footer:
         _render_session(d, btn)
+        buf = io.BytesIO()
+        img.save(buf, "PNG")
+        return buf.getvalue()
+    if btn.stats:
+        _render_stats(d, btn)
         buf = io.BytesIO()
         img.save(buf, "PNG")
         return buf.getvalue()
@@ -338,22 +423,99 @@ def build_zip(buttons: dict[int, Button], small_png: bytes | None = None) -> byt
 
 class D200:
     def __init__(self) -> None:
-        info = next((d for d in hid.enumerate(VID, PID) if d["interface_number"] == 0), None)
-        if not info:
-            raise RuntimeError("D200 을 찾지 못했어요 (USB 연결과 Ulanzi Studio 종료를 확인하세요)")
-        self.dev = hid.device()
-        self.dev.open_path(info["path"])
+        self.dev = self._open_device()
         self._lock = threading.Lock()
         self._stop = threading.Event()
         self.disconnected = threading.Event()
+        self._write_queue: queue.Queue[list[bytes]] = queue.Queue(maxsize=32)
+        self._write_started_at = 0.0
+        self._write_in_flight = False
+        self._writer = threading.Thread(target=self._write_loop, name="agentmon-d200-writer", daemon=True)
+        self._writer.start()
         self._small = "1|0|0|00:00:00|0"
+        self._last_buttons: tuple[int, bytes] | None = None
         self.on_event: Callable[[InputEvent], None] | None = None
         self.on_info: Callable[[str], None] | None = None
 
+    @staticmethod
+    def _open_device():
+        info = next((d for d in hid.enumerate(VID, PID) if d["interface_number"] == 0), None)
+        if not info:
+            raise RuntimeError("D200 을 찾지 못했어요 (USB 연결과 Ulanzi Studio 종료를 확인하세요)")
+        dev = hid.device()
+        dev.open_path(info["path"])
+        return dev
+
     def _write(self, packets: list[bytes]) -> None:
-        with self._lock:
-            for p in packets:
-                self.dev.write(b"\x00" + p)
+        try:
+            self._write_queue.put_nowait(packets)
+        except queue.Full:
+            # 최신 화면이 이전 화면보다 중요하므로 오래된 전송 묶음을 버린다.
+            try:
+                self._write_queue.get_nowait()
+            except queue.Empty:
+                pass
+            try:
+                self._write_queue.put_nowait(packets)
+            except queue.Full:
+                pass
+
+    def _write_loop(self) -> None:
+        stop = self._stop
+        while not stop.is_set():
+            try:
+                packets = self._write_queue.get(timeout=0.5)
+            except queue.Empty:
+                continue
+            self._write_started_at = time.monotonic()
+            self._write_in_flight = True
+            try:
+                with self._lock:
+                    for p in packets:
+                        self.dev.write(b"\x00" + p)
+            except (OSError, ValueError):
+                if stop is self._stop:
+                    self.disconnected.set()
+                stop.set()
+                return
+            finally:
+                self._write_in_flight = False
+
+    def write_stalled(self) -> bool:
+        """USB 쓰기가 장시간 끝나지 않아 화면이 고정된 상태인지 반환한다."""
+        return (
+            self._write_in_flight
+            and time.monotonic() - self._write_started_at >= WRITE_STALL_SEC
+        )
+
+    def reconnect(self) -> bool:
+        """현재 프로세스 안에서 정지한 HID 핸들을 닫고 D200을 다시 연결한다."""
+        old_stop = self._stop
+        old_dev = self.dev
+        old_stop.set()
+        try:
+            old_dev.close()
+        except (OSError, ValueError):
+            pass
+        self._writer.join(0.5)
+
+        try:
+            new_dev = self._open_device()
+        except (OSError, RuntimeError, ValueError):
+            self.disconnected.set()
+            return False
+
+        self.dev = new_dev
+        self._stop = threading.Event()
+        self.disconnected.clear()
+        self._write_queue = queue.Queue(maxsize=32)
+        self._write_started_at = 0.0
+        self._write_in_flight = False
+        self._last_buttons = None
+        self._writer = threading.Thread(target=self._write_loop, name="agentmon-d200-writer", daemon=True)
+        self._writer.start()
+        self.start()
+        return True
 
     def send(self, cmd: int, data: bytes) -> None:
         self._write([_frame(cmd, len(data), data)])
@@ -368,6 +530,11 @@ class D200:
     def set_buttons(self, buttons: dict[int, Button], partial: bool = False, small_png: bytes | None = None) -> None:
         payload = build_zip(buttons, small_png)
         cmd = CMD_PARTIAL_UPDATE if partial else CMD_SET_BUTTONS
+        marker = (cmd, payload)
+        if marker == self._last_buttons:
+            return
+        self._last_buttons = marker
+        METRICS.add("d200_button_transfers")
         first = payload[: PACKET - HEADER]
         packets = [_frame(cmd, len(payload), first)]
         for off in range(PACKET - HEADER, len(payload), PACKET):
@@ -389,18 +556,21 @@ class D200:
             self.on_info(data.split(b"\x00")[0].decode("ascii", "replace"))
 
     def _read_loop(self) -> None:
-        while not self._stop.is_set():
+        stop = self._stop
+        while not stop.is_set():
             try:
                 r = self.dev.read(PACKET, 100)
             except (OSError, ValueError):
-                self.disconnected.set()
-                self._stop.set()
+                if stop is self._stop:
+                    self.disconnected.set()
+                stop.set()
                 return
             if r:
                 self._parse(bytes(r))
 
     def _keepalive_loop(self) -> None:
-        while not self._stop.wait(5):
+        stop = self._stop
+        while not stop.wait(5):
             mode = int(self._small.split("|")[0])
             self.set_small_window(mode)
 
@@ -410,5 +580,7 @@ class D200:
 
     def close(self) -> None:
         self._stop.set()
-        time.sleep(0.2)
-        self.dev.close()
+        try:
+            self._writer.join(0.2)
+        finally:
+            self.dev.close()
