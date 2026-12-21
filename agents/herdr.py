@@ -18,9 +18,7 @@ import os
 import subprocess
 import time
 
-import psutil
-
-from .base import AgentSession
+from .base import AgentSession, process_name_exists
 
 APP_TITLE = "Herdr"
 _LOCAL = os.environ.get("LOCALAPPDATA", "")
@@ -29,7 +27,7 @@ _HC = os.path.join(_LOCAL, "Programs", "herdr-core", "hc.exe")
 _NO_WINDOW = 0x08000000
 
 # agentmon KEY → herdr의 agent 이름
-_AGENT_TYPE = {"claude": "claude-code", "codex": "codex"}
+_AGENT_TYPE = {"claude": "claude-code", "codex": "codex", "agy": "antigravity"}
 
 _LS_TTL = 3    # 터미널 목록·상태 캐시 (세션 갱신 주기 2초)
 _GET_TTL = 10  # 터미널 상세(pid·제목) 캐시
@@ -39,8 +37,7 @@ _get_cache: dict[str, tuple[float, dict]] = {}
 
 def alive() -> bool:
     try:
-        return any((p.info.get("name") or "").lower() == "herdr-app.exe"
-                   for p in psutil.process_iter(["name"]))
+        return process_name_exists({"herdr-app.exe"})
     except Exception:
         return False
 
@@ -57,14 +54,14 @@ def _norm(path: str) -> str:
 
 
 def _terminals(fresh: bool = False) -> list[dict]:
-    """live 에이전트 터미널: address, agent, cwd, status, pid, title."""
+    """Herdr 터미널: address, agent, cwd, status, pid, title, state."""
     global _ls_cache
     now = time.time()
     if not fresh and now - _ls_cache[0] < _LS_TTL:
         return _ls_cache[1]
     out = []
-    for t in _hc("ls").get("terminals", []):
-        if t.get("state") != "live" or t.get("agent") not in _AGENT_TYPE.values():
+    for t in _hc("ls", "--all").get("terminals", []):
+        if t.get("agent") not in (*_AGENT_TYPE.values(), "powershell.exe"):
             continue
         hit = _get_cache.get(t["address"])
         # 완료 터미널도 캐시한다. 매번 hc get을 호출하면 세션 갱신 루프가 막힌다.
@@ -77,7 +74,9 @@ def _terminals(fresh: bool = False) -> list[dict]:
             status = "unread" if seen < (t.get("turn") or 0) else "read"
         else:
             status = t.get("status") or ""
-        out.append({**t, "status": status, "pid": (d.get("foreground") or {}).get("pid"),
+        fg = d.get("foreground") or {}
+        out.append({**t, "cwd": fg.get("cwd") or t.get("cwd") or "",
+                    "status": status, "pid": fg.get("pid"),
                     "title": d.get("title") or ""})
     _ls_cache = (now, out)
     return out
@@ -88,6 +87,8 @@ def _match(s: AgentSession, terms: list[dict], strict: bool) -> dict | None:
     strict 면 같은 폴더 터미널이 여럿일 때 폴더로는 고르지 않는다."""
     agent = _AGENT_TYPE.get(s.agent)
     cands = [t for t in terms if t["agent"] == agent]
+    if s.agent == "codex":
+        cands += [t for t in terms if t["agent"] == "powershell.exe"]
     if s.pid:
         for t in cands:
             if t["pid"] == s.pid:
@@ -103,23 +104,28 @@ def _match(s: AgentSession, terms: list[dict], strict: bool) -> dict | None:
     return None
 
 
-def statuses(sessions: list[AgentSession]) -> dict[str, str]:
+def statuses(sessions: list[AgentSession]) -> dict[str, str] | None:
     """세션 key → herdr 터미널 status. herdr 밖 세션은 빠진다.
     한 터미널에는 가장 최근 세션 하나만 붙인다 (같은 폴더의 예전 세션이 되살아나지 않게)."""
     if not alive() or not os.path.isfile(_HC):
-        return {}
+        return None
     try:
         terms = _terminals()
     except Exception as e:
         print(f"herdr status error: {e}", flush=True)
-        return {}
+        return None
     out: dict[str, str] = {}
     used: set[str] = set()
     for s in sorted(sessions, key=lambda s: -s.mtime):
-        t = _match(s, terms, strict=True)
-        if t and t["address"] not in used:
+        # 최신 세션부터 처리하고 address를 used로 막으므로, 같은 폴더의
+        # 현재 idle 세션도 폴더 기준으로 연결할 수 있다.
+        available = [t for t in terms if t["address"] not in used]
+        t = _match(s, available, strict=False)
+        if t:
             used.add(t["address"])
-            out[s.key] = t.get("status") or ""
+            if not s.title and t.get("title"):
+                s.title = t["title"]
+            out[s.key] = "closed" if t.get("state") == "finished" else t.get("status") or ""
     return out
 
 

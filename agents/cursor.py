@@ -16,9 +16,8 @@ import subprocess
 import time
 from dataclasses import dataclass
 
-import psutil
-
-from .base import HOME, AgentSession, Limit, Window, recent_files, tail_lines
+from .base import HOME, AgentSession, Limit, Window, process_name_exists, recent_files
+from .watch import WATCH
 
 KEY = "cursor"
 LABEL = "Cursor"
@@ -29,12 +28,19 @@ APP_TITLE = "Cursor"
 
 _TRANSCRIPT_GLOB = f"{HOME}/.cursor/projects/**/agent-transcripts/**/*.jsonl"
 _STALE_SEC = 90
+_sessions_cache: tuple[float, list[AgentSession]] = (0.0, [])
+_login_cache: tuple[float, bool] | None = None
+_LOGIN_TTL = 300
+
+
+def refresh() -> None:
+    global _login_cache
+    _login_cache = None
 
 
 def _alive() -> bool:
     try:
-        return any((p.info.get("name") or "").lower() == "cursor.exe"
-                   for p in psutil.process_iter(["name"]))
+        return process_name_exists({"cursor.exe"})
     except Exception:
         return False
 
@@ -52,8 +58,8 @@ def _project(path: str) -> str:
 
 
 def _title(path: str) -> str:
-    try:
-        for line in reversed(tail_lines(path, os.path.getsize(path), 131072)):
+    def read(lines: list[str]) -> str:
+        for line in reversed(lines):
             d = json.loads(line)
             if d.get("role") != "user":
                 continue
@@ -61,12 +67,17 @@ def _title(path: str) -> str:
                 text = item.get("text", "") if isinstance(item, dict) else ""
                 if text and not text.startswith("<timestamp>"):
                     return text.splitlines()[0][:48]
-    except (OSError, ValueError, TypeError, AttributeError):
-        pass
-    return ""
+        return ""
+    try:
+        return WATCH.read_tail_cached(path, read) or ""
+    except (ValueError, TypeError, AttributeError):
+        return ""
 
 
 def sessions() -> list[AgentSession]:
+    global _sessions_cache
+    if time.monotonic() - _sessions_cache[0] < 30:
+        return _sessions_cache[1]
     now = time.time()
     out = []
     for path in recent_files(_TRANSCRIPT_GLOB):
@@ -84,23 +95,28 @@ def sessions() -> list[AgentSession]:
             ))
         except OSError:
             continue
+    _sessions_cache = (time.monotonic(), out)
     return out
 
 
 @dataclass
 class CursorUsage:
-    """Cursor 계정 상태. 앱 내부 한도 원본을 기다리는 동안 조회 상태를 표시한다."""
+    """Cursor 계정 상태. Cursor는 로컬 한도 원본이 없어 실행/로그인 상태만 표시한다."""
     login_required: bool = False
 
     @property
     def limits(self) -> list[Limit]:
-        alt = "로그인 필요" if self.login_required else "한도 조회"
+        alt = "로그인 필요" if self.login_required else "한도 미지원"
         return [Limit("5H", Window(), 5, alt=alt),
                 Limit("주간", Window(), 168, alt=alt)]
 
 
 def _logged_in() -> bool:
     """Cursor CLI의 인증 상태만 읽고 토큰 값은 보관·출력하지 않는다."""
+    global _login_cache
+    now = time.monotonic()
+    if _login_cache is not None and now - _login_cache[0] < _LOGIN_TTL:
+        return _login_cache[1]
     command = shutil.which("cursor-agent")
     if command:
         try:
@@ -111,17 +127,20 @@ def _logged_in() -> bool:
             )
             status = json.loads(result.stdout)
             if isinstance(status, dict) and "isAuthenticated" in status:
-                return bool(status["isAuthenticated"])
+                _login_cache = (now, bool(status["isAuthenticated"]))
+                return _login_cache[1]
         except (OSError, ValueError, subprocess.SubprocessError):
             pass
     try:
         config = json.load(open(f"{HOME}/.cursor/cli-config.json", encoding="utf-8"))
-        return bool(config.get("authInfo"))
+        _login_cache = (now, bool(config.get("authInfo")))
+        return _login_cache[1]
     except (OSError, ValueError, TypeError):
+        _login_cache = (now, False)
         return False
 
 
 def usage() -> CursorUsage | None:
     if not _logged_in():
         return CursorUsage(login_required=True)
-    return CursorUsage() if _alive() or activity_mtime() else None
+    return CursorUsage() if _alive() else None

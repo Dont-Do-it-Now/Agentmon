@@ -16,10 +16,9 @@ import time
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 
-import psutil
-
-from .base import (HOME, AgentSession, Limit, Window, http_json, parse_cached, parse_ts,
-                   project_name, recent_files, tail_lines, window)
+from .base import (HOME, AgentSession, Limit, Window, format_model_effort, http_json,
+                   incremental_jsonl, parse_ts, process_exists, project_name, recent_files,
+                   tail_lines, window)
 
 KEY = "claude"
 LABEL = "Claude"
@@ -32,16 +31,28 @@ _NPX = ["npx.cmd" if platform.system() == "Windows" else "npx"]
 SESSION_GLOB = f"{HOME}/.claude/sessions/*.json"
 LOG_GLOB = f"{HOME}/.claude/projects/**/*.jsonl"
 STATUS_SNAPSHOT = f"{HOME}/.cache/d200/claude_status.json"
+USAGE_CACHE = f"{HOME}/.cache/d200/claude_usage.json"
 CRED = f"{HOME}/.claude/.credentials.json"
 # 데스크톱 앱의 세션 메타: lastFocusedAt(앱에서 연 시각), lastTurnEdgeAt(턴 끝난 시각), ms 단위
 APP_SESSIONS = os.path.join(os.environ.get("APPDATA", ""), "Claude", "claude-code-sessions")
+_sessions_cache: tuple[tuple, list[AgentSession]] = ((), [])
+_sessions_cache_at = 0.0
 BLOCK = timedelta(hours=5)
 
 _CLIENT_ID = "9d1c250a-e61b-44d9-88ed-5944d1962f5e"  # Claude Code 공개 OAuth client
 _LIVE_TTL = 120  # 사용량 API 는 자주 부르면 429
+_USAGE_CACHE_TTL = 130  # 재시작 직후 마지막 정상 한도를 즉시 표시 (live TTL+10s)
 # True 면 만료된 토큰을 refresh token 으로 갱신하고 .credentials.json 에 덮어쓴다
 TOKEN_REFRESH = True
 _live_cache: tuple[float, tuple[Window, Window] | None] = (0.0, None)
+_ccusage_cache: tuple[float, Window, Window, float | None] | None = None
+_CCUSAGE_TTL = 300
+
+
+def refresh() -> None:
+    global _live_cache, _ccusage_cache
+    _live_cache = (0.0, None)
+    _ccusage_cache = None
 
 
 # ---- 세션 ----
@@ -51,9 +62,47 @@ _ctx_cache: dict[str, tuple[int, tuple[str, str, float | None]]] = {}
 
 
 def _model_name(mid: str) -> str:
-    """claude-opus-5-5 → Opus 5.5"""
-    parts = [p for p in mid.replace("claude-", "").split("-") if not (p.isdigit() and len(p) == 8)]
-    return f"{parts[0].title()} {'.'.join(parts[1:])}".strip() if parts else ""
+    """claude-sonnet-5 → Sonnet-5.0, claude-opus-4-6 → Opus-4.6"""
+    clean = mid.split("[")[0]
+    parts = [p for p in clean.replace("claude-", "").split("-") if not (p.isdigit() and len(p) == 8)]
+    if not parts:
+        return ""
+    name = parts[0].title()
+    ver = ".".join(parts[1:])
+    if ver and "." not in ver:
+        ver += ".0"
+    return f"{name}-{ver}" if ver else name
+
+
+_SETTINGS = f"{HOME}/.claude/settings.json"
+_settings_cache: tuple[float, dict] = (0.0, {})
+
+
+def _read_settings() -> dict:
+    global _settings_cache
+    try:
+        mtime = os.path.getmtime(_SETTINGS)
+        if mtime == _settings_cache[0]:
+            return _settings_cache[1]
+        data = json.load(open(_SETTINGS, encoding="utf-8"))
+        if isinstance(data, dict):
+            _settings_cache = (mtime, data)
+            return data
+    except (OSError, ValueError, TypeError):
+        pass
+    return {}
+
+
+def current_model() -> str:
+    """현재 설정된 모델과 effort (예: 'Sonnet 5·H')."""
+    cfg = _read_settings()
+    mid = cfg.get("model") or ""
+    if not mid:
+        return ""
+    ms = cfg.get("modelSettings") or {}
+    entry = ms.get(mid) or ms.get(mid.split("[")[0]) or {}
+    effort = entry.get("effortLevel") or cfg.get("effortLevel") or ""
+    return format_model_effort(_model_name(mid), effort)
 
 
 def _context(sid: str) -> tuple[str, str, float | None]:
@@ -107,11 +156,21 @@ def _app_viewed(host: str) -> bool:
 
 
 def sessions() -> list[AgentSession]:
+    global _sessions_cache, _sessions_cache_at
+    if time.monotonic() - _sessions_cache_at < 30:
+        return _sessions_cache[1]
+    files = glob.glob(SESSION_GLOB)
+    try:
+        marker = tuple((f, os.stat(f).st_mtime_ns, os.stat(f).st_size) for f in files)
+    except OSError:
+        marker = tuple(files)
+    if marker == _sessions_cache[0]:
+        return _sessions_cache[1]
     out = []
-    for f in glob.glob(SESSION_GLOB):
+    for f in files:
         try:
             d = json.load(open(f, encoding="utf-8"))
-            if not d.get("cwd") or not psutil.pid_exists(int(d["pid"])):
+            if not d.get("cwd") or not process_exists(int(d["pid"])):
                 continue
             started = (d.get("startedAt") or 0) / 1000
             ts = (d.get("statusUpdatedAt") or d.get("updatedAt") or d.get("startedAt") or 0) / 1000
@@ -131,6 +190,8 @@ def sessions() -> list[AgentSession]:
             ))
         except (OSError, ValueError, KeyError, TypeError):
             pass
+    _sessions_cache = (marker, out)
+    _sessions_cache_at = time.monotonic()
     return out
 
 
@@ -185,12 +246,41 @@ def _token() -> str:
     return o["accessToken"]
 
 
+def _load_usage_cache() -> tuple[float, tuple[Window, Window]] | None:
+    try:
+        d = json.load(open(USAGE_CACHE, encoding="utf-8"))
+        saved = float(d["saved_at"])
+        limits = tuple(Window(float(w["used_percent"]), parse_ts(w["resets_at"])) for w in d["limits"])
+        return saved, limits  # type: ignore[return-value]
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+def _save_usage_cache(limits: tuple[Window, Window]) -> None:
+    try:
+        os.makedirs(os.path.dirname(USAGE_CACHE), exist_ok=True)
+        with open(USAGE_CACHE, "w", encoding="utf-8") as f:
+            json.dump({"saved_at": time.time(), "limits": [
+                {"used_percent": w.used_percent, "resets_at": w.resets_at.isoformat() if w.resets_at else ""}
+                for w in limits
+            ]}, f)
+    except OSError:
+        pass
+
+
 def live() -> tuple[Window, Window] | None:
     """Anthropic OAuth 사용량 API 에서 (5시간, 주간) 한도를 조회. 실패 시 마지막 성공값."""
     global _live_cache
     at, last = _live_cache
     if time.time() - at < _LIVE_TTL:
         return last
+    cached = _load_usage_cache()
+    if cached:
+        saved, limits = cached
+        reset = limits[0].resets_at
+        if time.time() - saved < _USAGE_CACHE_TTL and (reset is None or reset > datetime.now(timezone.utc)):
+            _live_cache = (time.time(), limits)
+            return limits
     try:
         d = http_json(
             "https://api.anthropic.com/api/oauth/usage",
@@ -198,42 +288,51 @@ def live() -> tuple[Window, Window] | None:
         )
         last = (window(d.get("five_hour"), "utilization", "resets_at"),
                 window(d.get("seven_day"), "utilization", "resets_at"))
+        _save_usage_cache(last)
     except Exception as e:
         print(f"{datetime.now():%H:%M:%S} claude usage error: {e}", flush=True)
+        if cached:
+            last = cached[1]
     _live_cache = (time.time(), last)
     return last
 
 
-def _parse_log(path: str) -> list[tuple]:
-    out = []
-    with open(path, errors="ignore") as fp:
-        for line in fp:
-            if '"usage"' not in line:
-                continue
-            try:
-                d = json.loads(line)
-            except ValueError:
-                continue
-            m = d.get("message")
-            if not isinstance(m, dict) or "usage" not in m or not d.get("timestamp"):
-                continue
-            u = m["usage"]
-            key = f"{m.get('id')}:{d.get('requestId')}"
-            out.append((
-                key,
-                parse_ts(d["timestamp"]),
-                m.get("model") or "?",
-                u.get("input_tokens", 0) or 0,
-                u.get("cache_creation_input_tokens", 0) or 0,
-                u.get("cache_read_input_tokens", 0) or 0,
-                u.get("output_tokens", 0) or 0,
-                d.get("sessionId"),
-            ))
-    return out
+def _parse_log_line(line: str) -> list[tuple]:
+    if '"usage"' not in line:
+        return []
+    try:
+        d = json.loads(line)
+    except ValueError:
+        return []
+    m = d.get("message")
+    if not isinstance(m, dict) or "usage" not in m or not d.get("timestamp"):
+        return []
+    u = m["usage"]
+    key = f"{m.get('id')}:{d.get('requestId')}"
+    return [(key, parse_ts(d["timestamp"]), m.get("model") or "?",
+             u.get("input_tokens", 0) or 0,
+             u.get("cache_creation_input_tokens", 0) or 0,
+             u.get("cache_read_input_tokens", 0) or 0,
+             u.get("output_tokens", 0) or 0, d.get("sessionId"))]
 
 
 def _ccusage_fill(u: ClaudeUsage) -> None:
     """ccusage CLI로 Claude 5H / 7-day 사용률을 채운다."""
+    global _ccusage_cache
+    now = time.monotonic()
+    if _ccusage_cache is not None and now - _ccusage_cache[0] < _CCUSAGE_TTL:
+        _, five_hour, seven_day, seven_day_cost = _ccusage_cache
+        if u.five_hour.used_percent is None:
+            u.five_hour = five_hour
+        if u.seven_day.used_percent is None and seven_day_cost is None:
+            u.seven_day = seven_day
+        if u.seven_day_cost is None:
+            u.seven_day_cost = seven_day_cost
+        return
+
+    five_hour = u.five_hour
+    seven_day = u.seven_day
+    seven_day_cost = u.seven_day_cost
     import subprocess
 
     # ── 5H: ccusage claude blocks --json ──────────────────────────────
@@ -254,7 +353,7 @@ def _ccusage_fill(u: ClaudeUsage) -> None:
                         used_pct = max(0.0, min(100.0, (1 - remaining_min / 300) * 100))
                         start = active.get("startTime")
                         reset_dt = parse_ts(start) + timedelta(hours=5) if start else None
-                        u.five_hour = Window(used_pct, reset_dt)
+                        five_hour = Window(used_pct, reset_dt)
         except Exception:
             pass
 
@@ -269,9 +368,17 @@ def _ccusage_fill(u: ClaudeUsage) -> None:
                 d = json.loads(r.stdout)
                 weekly = d.get("weekly", [])
                 if weekly:
-                    u.seven_day_cost = weekly[-1].get("totalCost")
+                    seven_day_cost = weekly[-1].get("totalCost")
         except Exception:
             pass
+
+    _ccusage_cache = (now, five_hour, seven_day, seven_day_cost)
+    if u.five_hour.used_percent is None:
+        u.five_hour = five_hour
+    if u.seven_day.used_percent is None and seven_day_cost is None:
+        u.seven_day = seven_day
+    if u.seven_day_cost is None:
+        u.seven_day_cost = seven_day_cost
 
 
 def usage(now: datetime | None = None) -> ClaudeUsage:
@@ -282,7 +389,7 @@ def usage(now: datetime | None = None) -> ClaudeUsage:
     seen: set[str] = set()
     recs = []
     for f in recent_files(LOG_GLOB):
-        for r in parse_cached(f, _parse_log):
+        for r in incremental_jsonl(f, _parse_log_line, "claude-usage"):
             if r[0] in seen:
                 continue
             seen.add(r[0])

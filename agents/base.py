@@ -15,11 +15,57 @@ import json
 import os
 import re
 import time
+import ctypes
+from ctypes import wintypes
 from dataclasses import dataclass
 from datetime import datetime, timezone
 
+from .watch import WATCH
+
 HOME = os.path.expanduser("~")
 LOOKBACK_DAYS = 8
+
+
+def process_exists(pid: int) -> bool:
+    if os.name != "nt":
+        return False
+    kernel = ctypes.windll.kernel32
+    handle = kernel.OpenProcess(0x1000, False, int(pid))
+    if handle:
+        kernel.CloseHandle(handle)
+        return True
+    return False
+
+
+class _ProcessEntry(ctypes.Structure):
+    _fields_ = [("size", wintypes.DWORD), ("usage", wintypes.DWORD),
+                ("pid", wintypes.DWORD), ("default_heap", ctypes.c_void_p),
+                ("module", wintypes.DWORD),
+                ("threads", wintypes.DWORD), ("parent", wintypes.DWORD),
+                ("priority", wintypes.LONG), ("flags", wintypes.DWORD),
+                ("name", wintypes.WCHAR * 260)]
+
+
+def process_name_exists(names: set[str]) -> bool:
+    if os.name != "nt":
+        return False
+    kernel = ctypes.windll.kernel32
+    snap = kernel.CreateToolhelp32Snapshot(0x00000002, 0)
+    if snap == ctypes.c_void_p(-1).value:
+        return False
+    try:
+        entry = _ProcessEntry()
+        entry.size = ctypes.sizeof(entry)
+        if not kernel.Process32FirstW(snap, ctypes.byref(entry)):
+            return False
+        wanted = {n.lower() for n in names}
+        while True:
+            if entry.name.lower() in wanted:
+                return True
+            if not kernel.Process32NextW(snap, ctypes.byref(entry)):
+                return False
+    finally:
+        kernel.CloseHandle(snap)
 
 
 @dataclass
@@ -44,7 +90,7 @@ class AgentSession:
     session_id: str
     project: str
     mtime: float              # 마지막 상태 변경 시각 (완료면 완료 시각)
-    state: str = "done"       # "running" | "done"
+    state: str = "done"       # "running" | "needs_input" | "done"
     title: str = ""
     focus_url: str | None = None  # 누르면 여는 딥링크
     seen: bool = False        # 완료 후 사용자가 확인했는지
@@ -62,6 +108,14 @@ class AgentSession:
     @property
     def is_running(self) -> bool:
         return self.state == "running"
+
+    @property
+    def needs_input(self) -> bool:
+        return self.state == "needs_input"
+
+    @property
+    def needs_attention(self) -> bool:
+        return self.needs_input
 
     @property
     def is_waiting(self) -> bool:
@@ -129,8 +183,7 @@ def http_json(url: str, headers: dict, body: dict | None = None, timeout: float 
     import ssl
     import urllib.request
 
-    import certifi
-    ctx = ssl.create_default_context(cafile=certifi.where())
+    ctx = ssl.create_default_context()
     data = json.dumps(body).encode() if body is not None else None
     req = urllib.request.Request(url, data=data, headers={"User-Agent": "agentmon", **headers})
     with urllib.request.urlopen(req, timeout=timeout, context=ctx) as r:
@@ -142,7 +195,12 @@ _cache: dict[str, tuple[float, int, list]] = {}
 
 def recent_files(pattern: str) -> list[str]:
     cutoff = time.time() - LOOKBACK_DAYS * 86400
-    return [f for f in glob.glob(pattern, recursive=True) if os.path.getmtime(f) >= cutoff]
+    return WATCH.files(pattern, cutoff)
+
+
+def incremental_jsonl(path: str, parser, key: str = "") -> list:
+    """변경된 JSONL의 새 줄만 파싱하고, 파일별 결과를 캐시한다."""
+    return WATCH.read_jsonl(path, parser, key)
 
 
 def parse_cached(path: str, parser) -> list:
@@ -165,3 +223,71 @@ def until(dt: datetime | None, now: datetime | None = None) -> str:
     h, rem = divmod(rem, 3600)
     m = rem // 60
     return f"{d}d{h}h" if d else (f"{h}h{m:02d}m" if h else f"{m}m")
+
+
+_EFFORT_SHORT = {
+    "none": "N",
+    "minimal": "Min",
+    "low": "L",
+    "medium": "M",
+    "med": "M",
+    "high": "H",
+    "xhigh": "XH",
+    "max": "Max",
+}
+
+_MODEL_WORDS = {
+    "Hydrogen": "Hydro",
+    "Helium": "He",
+    "Lithium": "Li",
+    "Nitrogen": "Nitro",
+    "Oxygen": "Oxy",
+    "Titanium": "Titan",
+    "Platinum": "Plat",
+    "Thinking": "Think",
+}
+
+
+def short_effort(effort: str) -> str:
+    """effort 문자열을 한두 글자 약어로 변환 (medium → M)."""
+    e = (effort or "").strip().lower()
+    if not e:
+        return ""
+    return _EFFORT_SHORT.get(e, e[0].upper())
+
+
+def split_model_effort(text: str) -> tuple[str, str]:
+    """'Gemini 4 Hydrogen (Medium)' → ('Gemini 4 Hydrogen', 'Medium')."""
+    s = (text or "").strip()
+    m = re.search(r"\s*\(([^)]+)\)\s*$", s)
+    if not m:
+        return s, ""
+    tail = m.group(1).strip()
+    if tail.lower() in _EFFORT_SHORT:
+        return s[:m.start()].strip(), tail
+    return s, ""
+
+
+def short_model_name(name: str) -> str:
+    """긴 모델명을 타일 하단에 들어갈 짧은 이름으로 축약."""
+    s = (name or "").strip()
+    if not s:
+        return ""
+    s = re.sub(r"^Claude\s+", "", s, flags=re.IGNORECASE)
+    if re.match(r"^Gemini\b", s, re.IGNORECASE):
+        s = re.sub(r"^Gemini\s*", "Gem ", s, flags=re.IGNORECASE)
+        parts = [_MODEL_WORDS.get(p, p) for p in s.split()]
+        return "-".join(parts)
+    if s.lower().startswith("gpt"):
+        parts = s.split("-")
+        return "-".join("GPT" if p.lower() == "gpt" else (p.title() if p.isalpha() else p) for p in parts)
+    return re.sub(r"\s+", "-", s)
+
+
+def format_model_effort(model: str, effort: str = "") -> str:
+    """'모델명 · E' 형식으로 조합."""
+    m = short_model_name(model)
+    e = short_effort(effort)
+    if m and e:
+        return f"{m} · {e}"
+    return m or ""

@@ -3,9 +3,9 @@
 Antigravity 가 ~/.gemini/antigravity/daemon/hub_<port>.json 에 남기는 포트·CSRF 토큰으로
 127.0.0.1 의 language server 를 호출한다. 외부 전송 없음.
 
-- 세션: GetAllCascadeTrajectories 의 status / lastUserViewTime
-- 한도: GetUserStatus 의 모델별 quotaInfo
-- 포커스: antigravity:// 딥링크로 창을 앞으로, 로컬 디버그 포트(CDP)로 대화 이동
+- 세션: GetAllCascadeTrajectories(데스크톱) / conversation_summaries.db(CLI)
+- 한도: GetUserStatus / RetrieveUserQuotaSummary (데스크톱 꺼짐 시 `agy usage --json` CLI 폴백)
+- 포커스: antigravity:// 딥링크로 창을 앞으로, 로컬 디버그 포트(CDP)로 대화 이동 (CLI는 herdr)
 """
 
 from __future__ import annotations
@@ -13,14 +13,17 @@ from __future__ import annotations
 import glob
 import json
 import os
+import platform
+import shutil
+import sqlite3
+import subprocess
 import time
 import urllib.request
 from dataclasses import dataclass, field
-from urllib.parse import unquote
+from urllib.parse import unquote, urlparse
 
-import psutil
-
-from .base import HOME, AgentSession, Limit, Window, iso, project_name, window
+from .base import (HOME, AgentSession, Limit, Window, format_model_effort, iso, project_name,
+                   process_exists, process_name_exists, split_model_effort, tail_lines, window)
 
 KEY = "agy"
 LABEL = "Antigravity"
@@ -33,9 +36,25 @@ _HUB_GLOB = f"{HOME}/.gemini/antigravity/daemon/hub_*.json"
 _ACTIVITY_GLOBS = (
     f"{HOME}/.gemini/antigravity/conversations/*.db",
     f"{HOME}/.gemini/antigravity/brain/*/.system_generated/tasks/*.log",
+    f"{HOME}/.gemini/antigravity-cli/conversations/*.db",
+    f"{HOME}/.gemini/antigravity-cli/log/*.lock",
+    f"{HOME}/.gemini/antigravity-cli/brain/*/.system_generated/logs/transcript.jsonl",
 )
 _SERVICE = "exa.language_server_pb.LanguageServerService"
 _DEVTOOLS_PORT = f"{HOME}/AppData/Roaming/Antigravity/DevToolsActivePort"
+_CLI_FALLBACK_WIN = f"{HOME}/AppData/Local/agy/bin/agy.exe"
+_CLI_DB = f"{HOME}/.gemini/antigravity-cli/conversation_summaries.db"
+_CLI_BRAIN = f"{HOME}/.gemini/antigravity-cli/brain"
+_CLI_SETTINGS = f"{HOME}/.gemini/antigravity-cli/settings.json"
+_CLI_LOOKBACK_SEC = 86400
+_CLI_STALE_SEC = 1800
+_USAGE_TTL = 300
+_usage_cache: tuple[float, AgyUsage | None] | None = None
+
+
+def refresh() -> None:
+    global _usage_cache
+    _usage_cache = None
 
 
 # ---- language server ----
@@ -44,7 +63,7 @@ def _hub() -> dict | None:
     for f in sorted(glob.glob(_HUB_GLOB), key=os.path.getmtime, reverse=True):
         try:
             h = json.load(open(f, encoding="utf-8"))
-            if psutil.pid_exists(int(h["pid"])):
+            if process_exists(int(h["pid"])):
                 return h
         except (OSError, ValueError, KeyError):
             continue
@@ -81,6 +100,9 @@ def activity_mtime() -> float:
 # ---- 세션 ----
 
 _meta_cache: dict[str, tuple[int, tuple[str, float | None]]] = {}
+_gui_model_cache: tuple[float, str, str] = (0.0, "", "")
+_cli_settings_cache: tuple[float, tuple[str, str]] = (0.0, ("", ""))
+_sessions_cache: tuple[float, list[AgentSession]] = (0.0, [])
 META_LOOKBACK_SEC = 86400  # 이보다 오래된 대화는 모델·컨텍스트를 조회하지 않는다
 
 
@@ -111,41 +133,191 @@ def _meta(cid: str, steps: int) -> tuple[str, float | None]:
         cw = _find(last, "contextWindowMetadata") or {}
         used, limit = cw.get("estimatedTokensUsed"), cw.get("maxContextTokens")
         name = _find(last, "modelDisplayName") or ""
-        result = (name.split(" (")[0], min(1.0, int(used) / int(limit)) if used and limit else None)
+        m_name, m_eff = split_model_effort(name)
+        if m_name:
+            global _gui_model_cache
+            _gui_model_cache = (time.time(), m_name, m_eff)
+        result = (m_name, min(1.0, int(used) / int(limit)) if used and limit else None)
     _meta_cache[cid] = (steps, result)
     return result
 
 
-def sessions() -> list[AgentSession]:
-    d = ls_call("GetAllCascadeTrajectories")
-    if not d:
+def _cli_alive() -> bool:
+    try:
+        return process_name_exists({"agy.exe", "agy"})
+    except Exception:
+        return False
+
+
+def _uri_to_path(uri: str) -> str:
+    if not uri:
+        return ""
+    parsed = urlparse(uri)
+    path = unquote(parsed.path) if parsed.scheme == "file" else unquote(uri)
+    if platform.system() == "Windows" and len(path) >= 3 and path[0] == "/" and path[2] == ":":
+        path = path[1:]
+    return path
+
+
+def _cli_model_name(mid: str) -> str:
+    if not mid:
+        return ""
+    parts = [p for p in mid.split("-") if p not in ("none", "low", "medium", "high", "xhigh", "max")]
+    return " ".join(p.title() for p in parts[:3])
+
+
+_cli_ctx_cache: dict[str, tuple[float, int, tuple[str, float | None]]] = {}
+
+
+def _cli_context(cid: str) -> tuple[str, float | None]:
+    path = f"{_CLI_BRAIN}/{cid}/.system_generated/logs/transcript.jsonl"
+    try:
+        st = os.stat(path)
+    except OSError:
+        return "", None
+    hit = _cli_ctx_cache.get(path)
+    if hit and hit[0] == st.st_mtime and hit[1] == st.st_size:
+        return hit[2]
+    result: tuple[str, float | None] = ("", None)
+    try:
+        for line in reversed(tail_lines(path, st.st_size)):
+            if '"MODEL"' not in line:
+                continue
+            try:
+                d = json.loads(line)
+            except ValueError:
+                continue
+            if d.get("source") != "MODEL":
+                continue
+            mid = d.get("model") or ""
+            used = (d.get("input_tokens") or 0) + (d.get("cache_read_tokens") or 0)
+            limit = 200_000 if "claude" in mid.lower() and used <= 200_000 else 1_000_000
+            result = (_cli_model_name(mid), min(1.0, used / limit) if used else None)
+            break
+    except OSError:
+        pass
+    _cli_ctx_cache[path] = (st.st_mtime, st.st_size, result)
+    return result
+
+
+def _cli_sessions() -> list[AgentSession]:
+    if not os.path.isfile(_CLI_DB):
         return []
-    out = []
-    for cid, v in (d.get("trajectorySummaries") or {}).items():
+    now = time.time()
+    alive = _cli_alive()
+    out: list[AgentSession] = []
+    try:
+        conn = sqlite3.connect(f"file:{_CLI_DB}?mode=ro", uri=True, timeout=2)
         try:
-            mod = iso(v.get("lastModifiedTime"))
-            running = v.get("status") == "CASCADE_RUN_STATUS_RUNNING"
-            viewed = iso((v.get("annotations") or {}).get("lastUserViewTime"))
-            ws = v.get("workspaces") or []
-            uri = ws[0].get("workspaceFolderAbsoluteUri", "") if ws else ""
-            title = v.get("summary") or ""
-            pid = (v.get("trajectoryMetadata") or {}).get("projectId") or "outside-of-project"
-            model, ctx = (_meta(cid, v.get("stepCount") or 0)
-                          if time.time() - mod < META_LOOKBACK_SEC else ("", None))
-            out.append(AgentSession(
-                KEY, cid, project_name(unquote(uri)) if uri else (title[:14] or "AGY"), mod,
-                state="running" if running else "done",
-                title=title,
-                model=model, context=ctx,
-                branch=(ws[0].get("branchName") or "") if ws else "",
-                # 창 제목이 대화 제목이라 제목으로는 못 찾는다: 딥링크로 창을 앞으로 가져온다
-                focus_url="antigravity://focus",
-                nav=f"/c/{cid}?project={pid}",
-                seen=viewed >= mod,  # Antigravity 에서 이미 열어봄
-            ))
-        except (AttributeError, TypeError):
+            rows = conn.execute(
+                "SELECT conversation_id, title, status, not_fully_idle, last_modified_time, workspace_uris"
+                " FROM conversation_summaries"
+                " WHERE killed = 0 AND COALESCE(parent_conversation_id, '') = ''"
+                " ORDER BY last_modified_time DESC LIMIT 30"
+            ).fetchall()
+        finally:
+            conn.close()
+    except sqlite3.Error:
+        return []
+
+    seen_cwds: set[str] = set()
+    for cid, title, status, not_fully_idle, last_mod, uris_raw in rows:
+        mod = iso(last_mod)
+        if not mod or now - mod > _CLI_LOOKBACK_SEC:
+            continue
+        cwd = ""
+        try:
+            uris = json.loads(uris_raw or "[]")
+            if uris:
+                cwd = _uri_to_path(uris[0])
+        except (ValueError, TypeError):
             pass
+        if "WAITING" in (status or ""):
+            state = "needs_input"
+        elif (status == "CASCADE_RUN_STATUS_RUNNING" or bool(not_fully_idle)) and alive and now - mod <= _CLI_STALE_SEC:
+            state = "running"
+        else:
+            state = "done"
+        cwd_key = os.path.normcase(os.path.normpath(cwd)) if cwd else ""
+        # 같은 폴더에서 새 대화가 이미 시작된 이전 대화는 이미 확인한 것으로 본다
+        superseded = bool(cwd_key and cwd_key in seen_cwds)
+        if cwd_key:
+            seen_cwds.add(cwd_key)
+        model, ctx = _cli_context(cid) if now - mod < META_LOOKBACK_SEC else ("", None)
+        out.append(AgentSession(
+            KEY, cid, project_name(cwd) if cwd else ((title or "")[:14] or "AGY"), mod,
+            state=state,
+            title=title or "",
+            model=model, context=ctx,
+            cwd=cwd,
+            seen=superseded,
+        ))
     return out
+
+
+def _cli_model_setting() -> tuple[float, str, str]:
+    global _cli_settings_cache
+    try:
+        mtime = os.path.getmtime(_CLI_SETTINGS)
+        if mtime != _cli_settings_cache[0]:
+            d = json.load(open(_CLI_SETTINGS, encoding="utf-8"))
+            _cli_settings_cache = (mtime, split_model_effort(d.get("model") or ""))
+        return _cli_settings_cache[0], *_cli_settings_cache[1]
+    except (OSError, ValueError, TypeError):
+        return 0.0, "", ""
+
+
+def current_model() -> str:
+    """현재 설정된 모델과 effort (예: 'Gem4-Hydro·M')."""
+    cli_mtime, cli_m, cli_e = _cli_model_setting()
+    gui_ts, gui_m, gui_e = _gui_model_cache
+    if gui_m and gui_ts >= cli_mtime and _hub() is not None:
+        return format_model_effort(gui_m, gui_e)
+    if cli_m:
+        return format_model_effort(cli_m, cli_e)
+    if gui_m:
+        return format_model_effort(gui_m, gui_e)
+    return ""
+
+
+def sessions() -> list[AgentSession]:
+    global _sessions_cache
+    if time.monotonic() - _sessions_cache[0] < 30:
+        return _sessions_cache[1]
+    by_id: dict[str, AgentSession] = {}
+    for s in _cli_sessions():
+        by_id[s.session_id] = s
+
+    d = ls_call("GetAllCascadeTrajectories")
+    if d:
+        for cid, v in (d.get("trajectorySummaries") or {}).items():
+            try:
+                mod = iso(v.get("lastModifiedTime"))
+                running = v.get("status") == "CASCADE_RUN_STATUS_RUNNING"
+                viewed = iso((v.get("annotations") or {}).get("lastUserViewTime"))
+                ws = v.get("workspaces") or []
+                uri = ws[0].get("workspaceFolderAbsoluteUri", "") if ws else ""
+                cwd = _uri_to_path(uri)
+                title = v.get("summary") or ""
+                pid = (v.get("trajectoryMetadata") or {}).get("projectId") or "outside-of-project"
+                model, ctx = (_meta(cid, v.get("stepCount") or 0)
+                              if time.time() - mod < META_LOOKBACK_SEC else ("", None))
+                by_id[cid] = AgentSession(
+                    KEY, cid, project_name(cwd) if cwd else (title[:14] or "AGY"), mod,
+                    state="running" if running else "done",
+                    title=title,
+                    model=model, context=ctx,
+                    branch=(ws[0].get("branchName") or "") if ws else "",
+                    cwd=cwd,
+                    # 창 제목이 대화 제목이라 제목으로는 못 찾는다: 딥링크로 창을 앞으로 가져온다
+                    focus_url="antigravity://focus",
+                    nav=f"/c/{cid}?project={pid}",
+                    seen=viewed >= mod,  # Antigravity 에서 이미 열어봄
+                )
+            except (AttributeError, TypeError):
+                pass
+    _sessions_cache = (time.monotonic(), list(by_id.values()))
+    return _sessions_cache[1]
 
 
 # ---- 포커스 ----
@@ -201,38 +373,158 @@ def focus(s: AgentSession) -> None:
 
 @dataclass
 class AgyUsage:
-    """창별 한도. 모델군(Gemini / Claude·GPT) 중 가장 빠듯한 값."""
+    """창별 한도. 모델군별 값과 호환용 집계 값을 함께 보관한다."""
     five_hour: Window = field(default_factory=Window)
     weekly: Window = field(default_factory=Window)
+    gemini_five_hour: Window = field(default_factory=Window)
+    gemini_weekly: Window = field(default_factory=Window)
+    claude_five_hour: Window = field(default_factory=Window)
+    claude_weekly: Window = field(default_factory=Window)
     login_required: bool = False
+    note: str = ""
 
     @property
     def limits(self) -> list[Limit]:
         return [Limit("5H", self.five_hour, 5),
                 Limit("주간", self.weekly, 168)]
 
+    def deck_bars(self, show_used: bool) -> list[tuple]:
+        """D200에서 agy 내부 Gemini/Claude quota를 한 줄씩 함께 표시한다."""
+        rows = [("5H", self.gemini_five_hour, self.claude_five_hour),
+                ("7D", self.gemini_weekly, self.claude_weekly)]
+        bars = []
+        for label, gemini, claude in rows:
+            labels = []
+            for prefix, w in (("G", gemini), ("C", claude)):
+                if w.used_percent is not None:
+                    value = _display_percent(w, show_used)
+                    labels.append(f"{prefix}{value:.0f}")
+            if not labels:
+                continue
+            known = [w for w in (gemini, claude) if w.used_percent is not None]
+            display_values = [
+                _display_percent(w, show_used)
+                for prefix, w in (("G", gemini), ("C", claude))
+                if w.used_percent is not None
+            ]
+            ratio = (max(display_values) if show_used else min(display_values)) / 100
+            bars.append((label, ratio, "#8aadf4", " ".join(labels)))
+        return bars
 
-def usage() -> AgyUsage | None:
-    """RetrieveUserQuotaSummary 의 모델군별 5h / weekly 버킷. Antigravity 가 꺼져 있으면 None.
-    (GetUserStatus 의 quotaInfo 는 5시간 한도만 준다)"""
+    def deck_weekly_title(self, show_used: bool) -> str:
+        """D200 한 칸 타일의 큰 7D 퍼센트 두 줄."""
+        values = []
+        for prefix, w in (("G", self.gemini_weekly), ("C", self.claude_weekly)):
+            if w.used_percent is not None:
+                value = _display_percent(w, show_used)
+                values.append(f"{prefix} {value:.0f}%")
+        return "\n".join(values)
+
+
+def _display_percent(w: Window, show_used: bool) -> float:
+    """AGY 타일의 남음/사용 표시를 공통으로 변환한다."""
+    value = w.used_percent if show_used else 100 - w.used_percent
+    return max(0.0, min(100.0, value))
+
+
+def _has_oauth_creds() -> bool:
     try:
         creds = json.load(open(f"{HOME}/.gemini/oauth_creds.json", encoding="utf-8"))
-        if not (creds.get("access_token") or creds.get("refresh_token")):
-            return AgyUsage(login_required=True)
+        return bool(creds.get("access_token") or creds.get("refresh_token"))
     except (OSError, ValueError, TypeError):
-        return AgyUsage(login_required=True)
-    d = ls_call("RetrieveUserQuotaSummary", {"metadata": {"ideName": "antigravity",
-                                                          "extensionName": "antigravity"}})
-    if not d:
+        return False
+
+
+def _cli_bin() -> str | None:
+    cmd = shutil.which("agy")
+    if cmd:
+        return cmd
+    if platform.system() == "Windows" and os.path.isfile(_CLI_FALLBACK_WIN):
+        return _CLI_FALLBACK_WIN
+    return None
+
+
+def _cli_quota() -> list[dict] | None:
+    """Antigravity 데스크톱 앱이 꺼져 있을 때 `agy usage --json` 으로 한도를 조회한다."""
+    cmd = _cli_bin()
+    if not cmd:
         return None
+    try:
+        kwargs: dict = {"capture_output": True, "text": True, "timeout": 10}
+        if platform.system() == "Windows":
+            kwargs["creationflags"] = 0x08000000
+        res = subprocess.run([cmd, "usage", "--json"], **kwargs)
+        if res.returncode != 0 or not res.stdout.strip():
+            return None
+        d = json.loads(res.stdout)
+        command = d.get("command") or {}
+        data = command.get("data") or command.get("response") or {}
+        groups = data.get("groups")
+        if not isinstance(groups, list):
+            groups = (d.get("response") or {}).get("groups")
+        return groups if isinstance(groups, list) else None
+    except (OSError, ValueError, TypeError, subprocess.SubprocessError):
+        return None
+
+
+def _usage_from_groups(groups: list[dict]) -> AgyUsage:
     g = AgyUsage()
-    for grp in (d.get("response") or d).get("groups") or []:
+    for grp in groups:
+        group_text = json.dumps(grp, ensure_ascii=False).lower()
+        kind = "claude" if any(name in group_text for name in
+                                ("claude", "sonnet", "opus", "3p")) else "gemini"
         for b in grp.get("buckets") or []:
-            slot = {"5h": "five_hour", "weekly": "weekly"}.get(b.get("window"))
-            if not slot or b.get("remainingFraction") is None:
+            slot = {
+                "5h": "five_hour", "5-hour": "five_hour", "five_hour": "five_hour",
+                "fiveHour": "five_hour", "weekly": "weekly", "7d": "weekly",
+            }.get(str(b.get("window") or "").strip())
+            rem = b.get("remainingFraction")
+            if rem is None:
+                rem = b.get("remaining_fraction")
+            if not slot or rem is None:
                 continue
-            w = window({"p": (1 - float(b["remainingFraction"])) * 100, "r": b.get("resetTime")}, "p", "r")
-            cur = getattr(g, slot)
+            reset = b.get("resetTime") or b.get("reset_time")
+            w = window({"p": (1 - float(rem)) * 100, "r": reset}, "p", "r")
+            model_slot = f"{kind}_{slot}"
+            cur = getattr(g, model_slot)
             if cur.used_percent is None or w.used_percent > cur.used_percent:
+                setattr(g, model_slot, w)
+            aggregate = getattr(g, slot)
+            if aggregate.used_percent is None or w.used_percent > aggregate.used_percent:
                 setattr(g, slot, w)
     return g
+
+
+def usage() -> AgyUsage | None:
+    """RetrieveUserQuotaSummary(데스크톱) 또는 `agy usage --json`(CLI)의 5h / weekly 버킷."""
+    global _usage_cache
+    now = time.monotonic()
+    if _usage_cache is not None and now - _usage_cache[0] < _USAGE_TTL:
+        return _usage_cache[1]
+    d = ls_call("RetrieveUserQuotaSummary", {"metadata": {"ideName": "antigravity",
+                                                          "extensionName": "antigravity"}})
+    groups = (d.get("response") or d).get("groups") if d else None
+    used_cli = False
+    if not groups:
+        groups = _cli_quota()
+        used_cli = True
+    parsed = _usage_from_groups(groups) if groups else None
+    if (not used_cli and groups
+            and (not parsed or not any(l.window.used_percent is not None for l in parsed.limits))):
+        cli_groups = _cli_quota()
+        if cli_groups:
+            groups = cli_groups
+            parsed = _usage_from_groups(groups)
+    if not groups or not parsed:
+        if _hub() is not None:
+            result = AgyUsage(note="한도 조회 실패")
+        else:
+            result = None if _has_oauth_creds() else AgyUsage(login_required=True)
+        _usage_cache = (now, result)
+        return result
+    if not any(l.window.used_percent is not None for l in parsed.limits):
+        result = AgyUsage(note="한도 조회 실패")
+    else:
+        result = parsed
+    _usage_cache = (now, result)
+    return result

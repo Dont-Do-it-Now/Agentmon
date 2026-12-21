@@ -7,6 +7,7 @@ import time
 from . import antigravity, claude, codex, cursor
 from . import herdr as _herdr
 from .base import AgentSession, Limit, Window, until
+from .metrics import METRICS
 
 MODULES = [claude, codex, antigravity, cursor]  # 덱·패널 표시 순서
 AGENTS = {m.KEY: m for m in MODULES}
@@ -19,44 +20,60 @@ LOOKBACK_SEC = 86400  # 이보다 오래된 세션은 무시
 RECENT_SEC = 3600     # 확인한 완료 세션을 목록에 남겨두는 시간
 
 
-def list_sessions(acks: dict[str, float] | None = None, baseline: float = 0.0,
-                  limit: int = 50) -> list[AgentSession]:
-    """실행 중 + 미확인 완료 + 최근 1시간 내 완료 세션.
-
-    acks: 세션 key → 사용자가 확인한 시각. baseline: 이 시각 이전 완료는 확인한 것으로 본다.
-    """
+def merge_sessions(found: list[AgentSession], acks: dict[str, float] | None = None,
+                   baseline: float = 0.0, limit: int = 50) -> list[AgentSession]:
+    """에이전트별 수집 결과를 화면용 세션 목록으로 합친다."""
     acks = acks or {}
     now = time.time()
-    found: list[AgentSession] = []
-    for m in MODULES:
-        try:
-            found += m.sessions()
-        except Exception as e:
-            print(f"{time.strftime('%H:%M:%S')} {m.KEY} session error: {e}", flush=True)
-
     # herdr 안의 세션은 herdr 의 읽음 표시를 따른다 (unread = herdr 화면의 done, read = idle)
     herdr_status = _herdr.statuses(found)
+    herdr_active = herdr_status is not None
     for s in found:
         if s.state != "done":
             continue
         acked = s.mtime <= acks.get(s.key, 0.0)
         st = herdr_status.get(s.key)
-        if st == "unread":
+        if st == "error":
+            s.state = "needs_input"
+        elif st == "closed":
+            s.seen = True
+        elif st == "unread":
             s.seen = acked
-        elif st in ("read", "idle") or acked or s.mtime <= baseline:
+        elif st == "idle":
+            # 덱에서 확인한 기록(acks)을 Herdr의 idle 상태가 덮어쓰지 않는다.
+            s.seen = s.seen or acked
+        elif st and st not in ("read", "closed"):
+            # Herdr가 작업 중으로 보는 세션은 DB의 오래된 done 상태보다 우선한다.
+            s.state = "running"
+            s.seen = False
+        elif st == "read" or acked or s.mtime <= baseline:
             s.seen = True
 
     out = []
     latest: dict[str, AgentSession] = {}  # 에이전트별 가장 최근 세션
     for s in found:
+        if herdr_active and s.agent in ("claude", "codex", "agy") and s.key not in herdr_status:
+            continue
         if s.agent not in latest or s.mtime > latest[s.agent].mtime:
             latest[s.agent] = s
         if now - s.mtime > LOOKBACK_SEC and not s.is_running:
             continue
-        if s.is_running or s.is_waiting or now - s.mtime < RECENT_SEC:
+        if s.is_running or s.needs_attention or s.is_waiting:
             out.append(s)
-    # 모든 에이전트가 덱에 항상 보이도록, 목록에 없는 에이전트는 마지막 세션을 남긴다
     shown = {s.agent for s in out}
-    out += [s for a, s in latest.items() if a not in shown]
-    out.sort(key=lambda s: (not s.is_running, not s.is_waiting, -s.mtime))
+    out += [s for a, s in latest.items() if a not in shown and not s.seen]
+    out.sort(key=lambda s: (not s.is_running, not s.needs_attention, not s.is_waiting, -s.mtime))
     return out[:limit]
+
+
+def list_sessions(acks: dict[str, float] | None = None, baseline: float = 0.0,
+                  limit: int = 50) -> list[AgentSession]:
+    """동기 호환용 세션 수집 함수."""
+    found: list[AgentSession] = []
+    for m in MODULES:
+        try:
+            with METRICS.measure(f"sessions.{m.KEY}"):
+                found += m.sessions()
+        except Exception as e:
+            print(f"{time.strftime('%H:%M:%S')} {m.KEY} session error: {e}", flush=True)
+    return merge_sessions(found, acks, baseline, limit)

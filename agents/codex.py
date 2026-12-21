@@ -10,15 +10,16 @@ from __future__ import annotations
 import glob
 import json
 import os
+import re
 import sqlite3
+import subprocess
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 
-import psutil
-
-from .base import (HOME, AgentSession, Limit, Window, http_json, iso, parse_cached, parse_ts,
-                   project_name, recent_files, tail_lines, window)
+from .base import (HOME, AgentSession, Limit, Window, format_model_effort, http_json, iso,
+                   incremental_jsonl, parse_ts, process_name_exists, project_name, recent_files,
+                   tail_lines, window)
 
 KEY = "codex"
 LABEL = "Codex"
@@ -30,8 +31,13 @@ APP_TITLE = "Codex"
 LOG_GLOB = f"{HOME}/.codex/sessions/**/*.jsonl"
 STATE_DB = f"{HOME}/.codex/state_5.sqlite"            # threads: cwd, updated_at, thread_source
 HISTORY_DB = f"{HOME}/.codex/thread_history_1.sqlite"  # thread_turns: status (inProgress/completed/...)
+CONFIG_TOML = f"{HOME}/.codex/config.toml"
+USAGEBAR = os.path.join(HOME, ".local", "bin", "usagebar.exe" if os.name == "nt" else "usagebar")
 LOOKBACK_SEC = 86400  # 이보다 오래 갱신 없는 스레드는 세션으로 보지 않는다
 STALE_SEC = 1800      # 실행 중인데 이 시간 동안 스레드 갱신이 없으면 완료로 간주
+_sessions_cache: list[AgentSession] = []
+_sessions_cache_marker = None
+_sessions_cache_at = 0.0
 
 
 # ---- 세션 ----
@@ -75,15 +81,67 @@ def _context(path: str) -> float | None:
 
 def _alive() -> bool:
     try:
-        return any((p.info.get("name") or "").lower() == "codex.exe"
-                   for p in psutil.process_iter(["name"]))
+        return process_name_exists({"codex.exe"})
     except Exception:
         return False
 
 
+_config_cache: tuple[float, tuple[str, str]] = (0.0, ("", ""))
+
+
+def _config_model() -> tuple[str, str]:
+    global _config_cache
+    try:
+        mtime = os.path.getmtime(CONFIG_TOML)
+        if mtime == _config_cache[0]:
+            return _config_cache[1]
+        text = open(CONFIG_TOML, encoding="utf-8").read()
+        m = re.search(r'^\s*model\s*=\s*"([^"]+)"', text, re.M)
+        e = re.search(r'^\s*model_reasoning_effort\s*=\s*"([^"]+)"', text, re.M)
+        res = (m.group(1) if m else "", e.group(1) if e else "")
+        _config_cache = (mtime, res)
+        return res
+    except OSError:
+        return "", ""
+
+
+def current_model() -> str:
+    """최근 스레드 또는 config.toml 의 모델과 effort (예: 'GPT-5.6-Luna·M')."""
+    model, effort = "", ""
+    try:
+        st = _db(STATE_DB)
+        try:
+            row = st.execute(
+                "SELECT model, reasoning_effort FROM threads"
+                " WHERE archived = 0 AND COALESCE(thread_source, '') != 'subagent'"
+                " ORDER BY updated_at DESC LIMIT 1"
+            ).fetchone()
+            if row:
+                model, effort = row[0] or "", row[1] or ""
+        finally:
+            st.close()
+    except sqlite3.Error:
+        pass
+    if not model:
+        model, effort = _config_model()
+    elif not effort:
+        _, effort = _config_model()
+    return format_model_effort(model, effort)
+
+
 def sessions() -> list[AgentSession]:
+    global _sessions_cache, _sessions_cache_marker, _sessions_cache_at
     alive = _alive()
     now = time.time()
+    if time.monotonic() - _sessions_cache_at < 30:
+        return _sessions_cache
+    try:
+        marker = tuple((os.stat(path).st_mtime_ns, os.stat(path).st_size)
+                       for path in (STATE_DB, HISTORY_DB))
+    except OSError:
+        marker = None
+    if marker == _sessions_cache_marker:
+        return _sessions_cache
     out = []
     try:
         st = _db(STATE_DB)
@@ -94,8 +152,10 @@ def sessions() -> list[AgentSession]:
                 " AND COALESCE(thread_source, '') != 'subagent'",
                 (int(now - LOOKBACK_SEC),)).fetchall()
             # 앱의 읽음 표시: first_unread_turn 이 NULL 이면 앱에서 다 읽은 스레드
-            read = {r[0] for r in st.execute(
-                "SELECT thread_id FROM thread_read_receipts WHERE first_unread_turn IS NULL")}
+            # 영수증이 없거나 NULL이면 Codex가 미읽음으로 표시하지 않는 상태다.
+            # first_unread_turn 값이 있는 스레드만 실제 미읽음 완료로 남긴다.
+            unread = {r[0] for r in st.execute(
+                "SELECT thread_id FROM thread_read_receipts WHERE first_unread_turn IS NOT NULL")}
             for tid, cwd, updated, rollout, model, branch, name in threads:
                 turn = hi.execute(
                     "SELECT status, started_at, completed_at FROM thread_turns"
@@ -112,13 +172,16 @@ def sessions() -> list[AgentSession]:
                     state=state, focus_url=f"codex://threads/{tid}",
                     title=name or "", cwd=cwd or "", model=(model or "").replace("gpt", "GPT"),
                     branch=branch or "", context=_context(rollout) if rollout else None,
-                    seen=state == "done" and tid in read,
+                    seen=state == "done" and tid not in unread,
                 ))
         finally:
             st.close()
             hi.close()
     except sqlite3.Error:
         pass
+    _sessions_cache_marker = marker
+    _sessions_cache = out
+    _sessions_cache_at = time.monotonic()
     return out
 
 
@@ -142,23 +205,19 @@ class CodexUsage:
                 Limit("주간", self.secondary, 168)]
 
 
-def _parse_log(path: str) -> list[tuple]:
-    out = []
-    with open(path, errors="ignore") as fp:
-        for line in fp:
-            if '"token_count"' not in line:
-                continue
-            try:
-                d = json.loads(line)
-            except ValueError:
-                continue
-            p = d.get("payload") or {}
-            if p.get("type") != "token_count":
-                continue
-            info = p.get("info") or {}
-            last = (info.get("last_token_usage") or {}).get("total_tokens", 0) or 0
-            out.append((parse_ts(d["timestamp"]), last, p.get("rate_limits")))
-    return out
+def _parse_log_line(line: str) -> list[tuple]:
+    if '"token_count"' not in line:
+        return []
+    try:
+        d = json.loads(line)
+    except ValueError:
+        return []
+    p = d.get("payload") or {}
+    if p.get("type") != "token_count":
+        return []
+    info = p.get("info") or {}
+    last = (info.get("last_token_usage") or {}).get("total_tokens", 0) or 0
+    return [(parse_ts(d["timestamp"]), last, p.get("rate_limits"))]
 
 
 def from_logs(now: datetime | None = None) -> CodexUsage:
@@ -168,7 +227,7 @@ def from_logs(now: datetime | None = None) -> CodexUsage:
     c = CodexUsage()
     latest_rl: tuple[datetime, dict] | None = None
     for f in recent_files(LOG_GLOB):
-        for ts, tokens, rl in parse_cached(f, _parse_log):
+        for ts, tokens, rl in incremental_jsonl(f, _parse_log_line, "codex-usage"):
             if ts >= week_start:
                 c.week_tokens += tokens
             if ts >= local_midnight:
@@ -225,5 +284,36 @@ def live() -> CodexUsage | None:
     return c
 
 
+def _usagebar_live() -> CodexUsage | None:
+    """설치된 Agent Usage 수집 결과를 우선 사용한다."""
+    if not os.path.isfile(USAGEBAR):
+        return None
+    try:
+        flags = 0x08000000 if os.name == "nt" else 0
+        raw = subprocess.check_output(
+            [USAGEBAR, "--config-dir", os.path.join(HOME, ".config", "agent-usage"),
+             "collect", "--format", "v1", "--quotas-only", "--all", "--panes", "[]"],
+            timeout=5, stderr=subprocess.DEVNULL, creationflags=flags)
+        report = json.loads(raw)
+        provider = next((p for p in report.get("providers", [])
+                         if p.get("family") == "codex" and p.get("status") == "ok"), None)
+        windows = (provider or {}).get("windows") or []
+        if len(windows) < 2:
+            return None
+        c = CodexUsage()
+        for attr, item in (("primary", windows[0]), ("secondary", windows[1])):
+            percent = item.get("usedPercentage")
+            reset = item.get("resetsAt")
+            setattr(c, attr, Window(
+                float(percent) if percent is not None else None,
+                datetime.fromtimestamp(reset, timezone.utc) if reset else None,
+            ))
+        c.primary_window_min = windows[0].get("windowMinutes")
+        c.updated = datetime.fromtimestamp(report["generatedAtMs"] / 1000, timezone.utc)
+        return c
+    except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError):
+        return None
+
+
 def usage() -> CodexUsage:
-    return live() or from_logs()
+    return _usagebar_live() or live() or from_logs()
