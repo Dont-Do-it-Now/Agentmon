@@ -25,7 +25,7 @@ Ulanzi D200 덱(버튼 13개 + 458x196 넓은 패널)에 코딩 에이전트의 
 - 각 에이전트의 파일 위치·API·포커스 방식은 그 모듈 상단 설명과 주석에 있다. 다시 조사하기 전에 먼저 읽는다.
 - 완료·미확인 판정(`seen`, `acks`, `baseline`)은 `list_sessions`와 `Dashboard`가 한다. 모듈은 앱이 알려주는 값만 `seen`에 넣는다.
 - Claude 한도 API는 자주 부르면 429가 난다. `agents/claude.py`의 120초 캐시를 줄이지 않는다.
-- `agents/claude.py`는 만료된 토큰을 갱신해 `~/.claude/.credentials.json`에 덮어쓴다 (`TOKEN_REFRESH`). 사용자가 켠 설정이다.
+- `agents/claude.py`의 `TOKEN_REFRESH`는 기본 `False`다. 켜면 만료된 토큰을 갱신해 `~/.claude/.credentials.json`에 덮어쓰는데, Claude Code 자체 갱신과 겹치면 로그아웃될 수 있다. 꺼져 있으면 만료 동안 마지막 캐시 한도나 "토큰 만료"를 보여준다.
 - 토큰·CSRF 값 등을 로그나 출력에 찍지 않는다.
 
 ## 덱 조작
