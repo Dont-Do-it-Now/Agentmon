@@ -1,4 +1,4 @@
-"""에이전트 레지스트리. 새 도구는 모듈을 만들어 MODULES 에 추가한다 (형식은 base.py 참고)."""
+"""에이전트 레지스트리와 세션 병합."""
 
 from __future__ import annotations
 
@@ -7,10 +7,10 @@ import time
 
 from . import antigravity, claude, codex, cursor
 from . import herdr as _herdr
-from .base import AgentSession, Limit, Window, until
+from .base import AgentModule, AgentSession, Limit, Window, until
 from .metrics import METRICS
 
-MODULES = [claude, codex, antigravity, cursor]  # 덱·패널 표시 순서
+MODULES: tuple[AgentModule, ...] = (claude, codex, antigravity, cursor)
 AGENTS = {m.KEY: m for m in MODULES}
 
 AGENT_LABEL = {m.KEY: m.LABEL for m in MODULES}

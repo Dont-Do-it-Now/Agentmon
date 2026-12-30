@@ -6,11 +6,11 @@ import ctypes
 import fnmatch
 import glob
 import os
+import stat
 import threading
 import time
 from collections import defaultdict
 from dataclasses import dataclass
-from pathlib import Path
 from typing import Callable
 from ctypes import wintypes
 
@@ -27,6 +27,8 @@ class _File:
 @dataclass
 class _Jsonl:
     identity: tuple[int, int] | None = None
+    generation: int = 0
+    mtime_ns: int = 0
     offset: int = 0
     pending: bytes = b""
     records: list = None
@@ -39,11 +41,11 @@ class _Jsonl:
 class FileWatchManager:
     """ReadDirectoryChangesW 기반 공통 파일 인덱스.
 
-    이벤트는 인덱스에 즉시 병합하고, 30초마다 저빈도 재색인으로 유실을 보완한다.
+    이벤트는 인덱스에 즉시 병합하고, 5분마다 재색인으로 유실을 보완한다.
     """
 
-    _NOTIFY = 0x00000001 | 0x00000002 | 0x00000004 | 0x00000010
-    _ACTIONS = {1: "add", 2: "remove", 3: "replace", 4: "rename_old", 5: "rename_new"}
+    _NOTIFY = 0x00000001 | 0x00000002 | 0x00000004 | 0x00000008 | 0x00000010
+    _ACTIONS = {1: "add", 2: "remove", 3: "modify", 4: "rename_old", 5: "rename_new"}
     _INVALID = ctypes.c_void_p(-1).value
     _MAX_FILES = 10000
     _MAX_CONTENT_CACHE = 4096
@@ -57,9 +59,8 @@ class FileWatchManager:
         self._patterns: set[str] = set()
         self._jsonl: dict[tuple[str, str], _Jsonl] = {}
         self._generation: dict[str, int] = defaultdict(int)
-        self._threads: list[threading.Thread] = []
-        self._started = False
-        self._last_rescan = 0.0
+        self._threads: dict[str, threading.Thread] = {}
+        self._last_rescan = time.monotonic()
 
     @staticmethod
     def _root(pattern: str) -> str:
@@ -77,14 +78,18 @@ class FileWatchManager:
                 return
             self._patterns.add(pattern)
             self._roots.setdefault(root, set()).add(pattern)
-            self._scan_root(root, {pattern})
-            if not self._started:
-                self._started = True
-                for watched_root in self._roots:
-                    t = threading.Thread(target=self._watch_root, args=(watched_root,),
-                                         name=f"agentmon-watch-{len(self._threads)}", daemon=True)
-                    self._threads.append(t)
-                    t.start()
+            self._scan_root(root, self._roots[root])
+            self._start_watcher(root)
+
+    def _start_watcher(self, root: str) -> None:
+        watcher = self._threads.get(root)
+        if watcher is not None and watcher.is_alive():
+            return
+        if os.path.isdir(root):
+            watcher = threading.Thread(target=self._watch_root, args=(root,),
+                                       name="agentmon-file-watch", daemon=True)
+            self._threads[root] = watcher
+            watcher.start()
 
     def _scan_root(self, root: str, patterns: set[str] | None = None) -> None:
         METRICS.add("file_scans")
@@ -95,11 +100,11 @@ class FileWatchManager:
                  for path in glob.iglob(pattern, recursive=True))
         for raw_path in paths:
             path = os.path.abspath(raw_path)
-            if not os.path.isfile(path):
-                continue
             try:
                 st = os.stat(path)
             except OSError:
+                continue
+            if not stat.S_ISREG(st.st_mode):
                 continue
             seen.add(path)
             self._files[path] = _File(path, st.st_size, st.st_mtime_ns)
@@ -115,6 +120,7 @@ class FileWatchManager:
                 return
             for root, patterns in self._roots.items():
                 self._scan_root(root, patterns)
+                self._start_watcher(root)
             self._prune_locked(time.time())
             self._last_rescan = now
 
@@ -148,7 +154,7 @@ class FileWatchManager:
                 return
             old = self._files.get(path)
             self._files[path] = _File(path, st.st_size, st.st_mtime_ns)
-            if action in ("add", "replace", "rename_new") or (old and st.st_size < old.size):
+            if action in ("add", "rename_new") or (old and st.st_size < old.size):
                 self._generation[path] += 1
 
     def _watch_root(self, root: str) -> None:
@@ -196,24 +202,34 @@ class FileWatchManager:
             return sorted(out)
 
     def read_jsonl(self, path: str, parser: Callable[[str], object], key: str = "") -> list:
-        cache_key = (os.path.abspath(path), key or getattr(parser, "__qualname__", repr(parser)))
+        path = os.path.abspath(path)
+        cache_key = (path, key or getattr(parser, "__qualname__", repr(parser)))
         with self._lock:
             state = self._jsonl.setdefault(cache_key, _Jsonl())
-            generation = self._generation[path]
+            generation = self._generation.get(path, 0)
         try:
             st = os.stat(path)
             identity = (st.st_dev, st.st_ino)
-            if state.identity != identity or st.st_size < state.offset or generation:
-                state.identity = identity
-                state.offset = 0
-                state.pending = b""
-                state.records.clear()
-                self._generation[path] = 0
+            replaced = (
+                state.identity != identity or state.generation != generation
+                or st.st_size < state.offset
+                or (st.st_size == state.offset and state.mtime_ns != st.st_mtime_ns)
+            )
+            offset = 0 if replaced else state.offset
+            if not replaced and st.st_size == offset:
+                return state.records
             with open(path, "rb") as fp:
                 METRICS.add("file_reads")
-                fp.seek(state.offset)
-                data = state.pending + fp.read()
+                fp.seek(offset)
+                data = fp.read(st.st_size - offset)
                 state.offset = fp.tell()
+            if replaced:
+                state.pending = b""
+                state.records.clear()
+            state.identity = identity
+            state.generation = generation
+            state.mtime_ns = st.st_mtime_ns
+            data = state.pending + data
             lines = data.splitlines(keepends=True)
             state.pending = lines.pop() if lines and not lines[-1].endswith((b"\n", b"\r")) else b""
             for raw in lines:

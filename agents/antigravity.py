@@ -49,7 +49,9 @@ _CLI_SETTINGS = f"{HOME}/.gemini/antigravity-cli/settings.json"
 _CLI_LOOKBACK_SEC = 86400
 _CLI_STALE_SEC = 1800
 _USAGE_TTL = 300
+_USAGE_FAIL_TTL = 30
 _usage_cache: tuple[float, AgyUsage | None] | None = None
+_usage_cache_ttl: float = _USAGE_TTL
 
 
 def refresh() -> None:
@@ -59,10 +61,19 @@ def refresh() -> None:
 
 # ---- language server ----
 
+# 접속 거부된 포트 → 거부된 시각. Windows 는 거부까지 2초가 걸리고, 죽은 hub 파일의 pid 가
+# 다른 프로세스에 재사용되면 살아 있는 것처럼 보여 매번 2초를 버린다.
+_dead_ports: dict[int, float] = {}
+_DEAD_PORT_SEC = 300
+
+
 def _hub() -> dict | None:
     for f in sorted(glob.glob(_HUB_GLOB), key=os.path.getmtime, reverse=True):
         try:
             h = json.load(open(f, encoding="utf-8"))
+            refused = _dead_ports.get(h["httpPort"])
+            if refused is not None and time.monotonic() - refused < _DEAD_PORT_SEC:
+                continue
             if process_exists(int(h["pid"])):
                 return h
         except (OSError, ValueError, KeyError):
@@ -87,7 +98,9 @@ def ls_call(method: str, body: dict | None = None, timeout: float = 4) -> dict |
         )
         with urllib.request.urlopen(req, timeout=timeout) as r:
             return json.loads(r.read())
-    except Exception:
+    except Exception as e:
+        if isinstance(getattr(e, "reason", None), ConnectionRefusedError):
+            _dead_ports[h["httpPort"]] = time.monotonic()
         return None
 
 
@@ -450,11 +463,18 @@ def _cli_quota() -> list[dict] | None:
     if not cmd:
         return None
     try:
-        kwargs: dict = {"capture_output": True, "text": True, "timeout": 10}
+        kwargs: dict = {
+            "capture_output": True,
+            "text": True,
+            "encoding": "utf-8",
+            "errors": "replace",
+            "timeout": 25,
+        }
         if platform.system() == "Windows":
             kwargs["creationflags"] = 0x08000000
         res = subprocess.run([cmd, "usage", "--json"], **kwargs)
         if res.returncode != 0 or not res.stdout.strip():
+            print(f"{time.strftime('%H:%M:%S')} agy cli quota failed: rc={res.returncode}", flush=True)
             return None
         d = json.loads(res.stdout)
         command = d.get("command") or {}
@@ -462,8 +482,15 @@ def _cli_quota() -> list[dict] | None:
         groups = data.get("groups")
         if not isinstance(groups, list):
             groups = (d.get("response") or {}).get("groups")
-        return groups if isinstance(groups, list) else None
-    except (OSError, ValueError, TypeError, subprocess.SubprocessError):
+        if not isinstance(groups, list):
+            print(f"{time.strftime('%H:%M:%S')} agy cli quota failed: no groups", flush=True)
+            return None
+        return groups
+    except subprocess.TimeoutExpired:
+        print(f"{time.strftime('%H:%M:%S')} agy cli quota timed out", flush=True)
+        return None
+    except (OSError, ValueError, TypeError, subprocess.SubprocessError) as e:
+        print(f"{time.strftime('%H:%M:%S')} agy cli quota error: {type(e).__name__}", flush=True)
         return None
 
 
@@ -497,9 +524,9 @@ def _usage_from_groups(groups: list[dict]) -> AgyUsage:
 
 def usage() -> AgyUsage | None:
     """RetrieveUserQuotaSummary(데스크톱) 또는 `agy usage --json`(CLI)의 5h / weekly 버킷."""
-    global _usage_cache
+    global _usage_cache, _usage_cache_ttl
     now = time.monotonic()
-    if _usage_cache is not None and now - _usage_cache[0] < _USAGE_TTL:
+    if _usage_cache is not None and now - _usage_cache[0] < _usage_cache_ttl:
         return _usage_cache[1]
     d = ls_call("RetrieveUserQuotaSummary", {"metadata": {"ideName": "antigravity",
                                                           "extensionName": "antigravity"}})
@@ -521,10 +548,13 @@ def usage() -> AgyUsage | None:
         else:
             result = None if _has_oauth_creds() else AgyUsage(login_required=True)
         _usage_cache = (now, result)
+        _usage_cache_ttl = _USAGE_FAIL_TTL
         return result
     if not any(l.window.used_percent is not None for l in parsed.limits):
         result = AgyUsage(note="한도 조회 실패")
+        _usage_cache_ttl = _USAGE_FAIL_TTL
     else:
         result = parsed
+        _usage_cache_ttl = _USAGE_TTL
     _usage_cache = (now, result)
     return result

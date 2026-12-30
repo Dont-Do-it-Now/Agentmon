@@ -35,14 +35,32 @@ _ls_cache: tuple[float, list[dict]] = (0.0, [])
 _get_cache: dict[str, tuple[float, dict]] = {}
 
 
-def alive() -> bool:
+class _CoreNotRunning(RuntimeError):
+    pass
+
+
+def _core_alive() -> bool:
     try:
-        return process_name_exists({"herdr-app.exe"})
+        return process_name_exists({"herdr-core.exe"})
+    except Exception:
+        return False
+
+
+def alive() -> bool:
+    """herdr-app 과 herdr-core 가 모두 실행 중일 때만 True.
+
+    herdr-core 가 떠 있지 않을 때 hc.exe 를 호출하면 hc 가 core 를
+    agentmon 의 권한/세션으로 자동 실행시켜 Named Pipe 접근 거부(OS Error 5)를 유발한다.
+    """
+    try:
+        return process_name_exists({"herdr-app.exe"}) and _core_alive()
     except Exception:
         return False
 
 
 def _hc(*args: str) -> dict:
+    if not _core_alive():
+        raise _CoreNotRunning("herdr-core.exe is not running")
     return json.loads(subprocess.check_output(
         [_HC, *args, "--json"], timeout=5, stderr=subprocess.DEVNULL,
         creationflags=_NO_WINDOW))
@@ -53,11 +71,11 @@ def _norm(path: str) -> str:
     return os.path.normcase(os.path.normpath(path)) if path else ""
 
 
-def _terminals(fresh: bool = False) -> list[dict]:
+def _terminals() -> list[dict]:
     """Herdr 터미널: address, agent, cwd, status, pid, title, state."""
     global _ls_cache
     now = time.time()
-    if not fresh and now - _ls_cache[0] < _LS_TTL:
+    if now - _ls_cache[0] < _LS_TTL:
         return _ls_cache[1]
     out = []
     for t in _hc("ls", "--all").get("terminals", []):
@@ -66,7 +84,7 @@ def _terminals(fresh: bool = False) -> list[dict]:
         hit = _get_cache.get(t["address"])
         # done 상태에서는 labels["herdr.seen"] 이 바뀔 수 있으므로 즉시 다시 조회해
         # 사용자가 Herdr에서 확인한 직후 덱에서도 바로 사라지게 한다.
-        need_get = fresh or not hit or (
+        need_get = not hit or (
             t.get("state") != "finished"
             and (t.get("status") == "done" or now - hit[0] > _GET_TTL)
         )
@@ -82,7 +100,7 @@ def _terminals(fresh: bool = False) -> list[dict]:
         out.append({**t, "cwd": fg.get("cwd") or t.get("cwd") or "",
                     "status": status, "pid": fg.get("pid"),
                     "title": d.get("title") or ""})
-    _ls_cache = (now, out)
+    _ls_cache = (time.time(), out)
     return out
 
 
@@ -115,6 +133,8 @@ def statuses(sessions: list[AgentSession]) -> dict[str, str] | None:
         return None
     try:
         terms = _terminals()
+    except _CoreNotRunning:
+        return None
     except Exception as e:
         print(f"herdr status error: {e}", flush=True)
         return None
@@ -135,14 +155,17 @@ def statuses(sessions: list[AgentSession]) -> dict[str, str] | None:
 
 def activate(s: AgentSession) -> bool:
     """herdr 안의 세션이면 그 터미널로 이동하고 True."""
-    if not alive() or not os.path.isfile(_HC):
+    if s.agent not in _AGENT_TYPE or not alive() or not os.path.isfile(_HC):
         return False
     try:
-        t = _match(s, _terminals(fresh=True), strict=False)
+        terms = [t for t in _terminals() if t.get("state") != "finished"]
+        t = _match(s, terms, strict=True)
         if not t:
             return False
         subprocess.run([_APP, "do", "agent.focus", "--terminal", t["address"]],
-                       timeout=5, capture_output=True, creationflags=_NO_WINDOW)
+                       timeout=5, capture_output=True, check=True, creationflags=_NO_WINDOW)
+    except _CoreNotRunning:
+        return False
     except Exception as e:
         print(f"herdr focus error: {e}", flush=True)
         return False

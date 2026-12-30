@@ -6,6 +6,7 @@ import io
 import os
 import platform
 from datetime import datetime, timezone
+from functools import lru_cache
 
 from PIL import Image, ImageDraw, ImageFont
 
@@ -20,6 +21,7 @@ else:
     _BOLD = _REG
 
 
+@lru_cache(maxsize=32)
 def _f(size: int, bold: bool = False) -> ImageFont.FreeTypeFont:
     return ImageFont.truetype(_BOLD if bold else _REG, size)
 

@@ -1,12 +1,4 @@
-"""에이전트 모듈 공통 타입·도우미.
-
-에이전트 모듈(agents/<name>.py)이 갖춰야 하는 것:
-    KEY, LABEL, SHORT, COLOR, BG, APP_TITLE   표시용 상수
-    sessions() -> list[AgentSession]          현재 세션과 상태
-    usage() -> 한도 객체 | None               `.limits -> list[Limit]` 를 가진 객체 (꺼져 있으면 None)
-    focus(session) (선택)                     딥링크만으로 부족할 때 세션을 여는 추가 동작
-새 도구는 파일을 만들고 agents/__init__.py 의 MODULES 에 추가하면 된다.
-"""
+"""에이전트 모듈 공통 타입·도우미."""
 
 from __future__ import annotations
 
@@ -19,6 +11,7 @@ import ctypes
 from ctypes import wintypes
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from typing import Literal, Protocol, runtime_checkable
 
 from .watch import WATCH
 
@@ -84,13 +77,16 @@ class Limit:
     alt: str = ""         # 사용률을 모를 때 대신 보여줄 값
 
 
+SessionState = Literal["running", "needs_input", "done"]
+
+
 @dataclass
 class AgentSession:
     agent: str
     session_id: str
     project: str
     mtime: float              # 마지막 상태 변경 시각 (완료면 완료 시각)
-    state: str = "done"       # "running" | "needs_input" | "done"
+    state: SessionState = "done"
     title: str = ""
     focus_url: str | None = None  # 누르면 여는 딥링크
     seen: bool = False        # 완료 후 사용자가 확인했는지
@@ -132,6 +128,24 @@ class AgentSession:
         if sec < 86400:
             return f"{sec // 3600}시간 전"
         return f"{sec // 86400}일 전"
+
+
+class AgentUsage(Protocol):
+    @property
+    def limits(self) -> list[Limit]: ...
+
+
+@runtime_checkable
+class AgentModule(Protocol):
+    KEY: str
+    LABEL: str
+    SHORT: str
+    COLOR: str
+    BG: str
+    APP_TITLE: str
+
+    def sessions(self) -> list[AgentSession]: ...
+    def usage(self) -> AgentUsage | None: ...
 
 
 def tail_lines(path: str, size: int, nbytes: int = 262144) -> list[str]:

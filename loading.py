@@ -54,10 +54,12 @@ class PacmanLoading:
                 i for i in _TEXT_TILES
                 if i > self.index or (i == self.index and pos <= 0.5)
             )
+        char = _TEXT.get(index, "") if index not in eaten else ""
+        if abs(index - self.index) > 1:
+            return Button(bg="#14151c", loading=bool(char), loading_phase=-2, loading_char=char)
         return Button(bg="#14151c", loading=True, loading_phase=self.index,
                        loading_index=index, loading_target=self.index,
                        loading_facing=self.facing,
                        loading_mouth_phase=self.mouth_phase,
                        loading_pos=pos,
-                       loading_char=_TEXT.get(index, ""),
-                       loading_eaten=eaten)
+                       loading_char=char)

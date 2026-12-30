@@ -60,7 +60,10 @@ def _project(path: str) -> str:
 def _title(path: str) -> str:
     def read(lines: list[str]) -> str:
         for line in reversed(lines):
-            d = json.loads(line)
+            try:
+                d = json.loads(line)
+            except ValueError:
+                continue
             if d.get("role") != "user":
                 continue
             for item in d.get("message", {}).get("content", []):
@@ -79,6 +82,7 @@ def sessions() -> list[AgentSession]:
     if time.monotonic() - _sessions_cache[0] < 30:
         return _sessions_cache[1]
     now = time.time()
+    alive = _alive()
     out = []
     for path in recent_files(_TRANSCRIPT_GLOB):
         if os.sep + "subagents" + os.sep in path:
@@ -86,7 +90,7 @@ def sessions() -> list[AgentSession]:
         try:
             mtime = os.path.getmtime(path)
             session_id = os.path.basename(os.path.dirname(path))
-            running = _alive() and now - mtime <= _STALE_SEC
+            running = alive and now - mtime <= _STALE_SEC
             out.append(AgentSession(
                 KEY, session_id, _project(path), mtime,
                 state="running" if running else "done",

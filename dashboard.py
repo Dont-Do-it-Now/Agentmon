@@ -12,10 +12,13 @@
 from __future__ import annotations
 
 import atexit
+import ctypes
+import faulthandler
 import json
 import os
 import signal
 import subprocess
+import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -30,6 +33,7 @@ from agents import (AGENT_COLOR, AGENT_LABEL, AGENTS, MODULES, AgentSession, Lim
 from agents import herdr as _herdr
 from agents.metrics import METRICS
 from panel import render_usage_panel_wide
+from aquarium import Aquarium
 from loading import PacmanLoading
 
 BASE = os.path.dirname(os.path.abspath(__file__))
@@ -37,6 +41,7 @@ SESSION_SEC = 2   # 세션 상태 갱신 주기
 ANIMATION_SEC = 0.2
 BLINK_SEC = 1.0   # 미확인 완료 타일 깜박임 주기
 USAGE_SEC = 60    # 한도 갱신 주기
+MANUAL_USAGE_SEC = 10  # 연속 조작으로 조회가 반복되지 않게 하는 최소 간격
 BRIGHTNESS = 80
 SESSIONS_PER_PAGE = 9
 NEXT_BUTTON = 9
@@ -60,7 +65,6 @@ def _log_event(message: str) -> None:
             f.write(line + "\n")
     except OSError:
         pass
-    print(line, flush=True)
 
 
 def _log_process_exit() -> None:
@@ -109,7 +113,6 @@ def _log_thread_exception(args) -> None:
 
 
 threading.excepthook = _log_thread_exception
-atexit.register(_log_process_exit)
 
 
 def _load_state() -> tuple[dict[str, float], float]:
@@ -133,13 +136,24 @@ def _save_state(acks: dict[str, float], baseline: float) -> None:
         print(f"{datetime.now():%H:%M:%S} state save error: {e}", flush=True)
 
 
+def _idle_sec() -> int:
+    """마지막 키보드·마우스 입력 뒤 지난 시간 (Windows 가 아니면 -1)."""
+    if os.name != "nt":
+        return -1
+
+    class LastInput(ctypes.Structure):
+        _fields_ = [("size", ctypes.c_uint), ("tick", ctypes.c_uint)]
+
+    info = LastInput(ctypes.sizeof(LastInput))
+    if not ctypes.windll.user32.GetLastInputInfo(ctypes.byref(info)):
+        return -1
+    return ((ctypes.windll.kernel32.GetTickCount() - info.tick) & 0xFFFFFFFF) // 1000
+
+
 # ---- 데이터 수집 ----
 
 def _focus(s: AgentSession) -> None:
     """세션이 속한 앱을 앞으로 가져오고, 가능하면 해당 세션을 연다."""
-    if s.agent == "codex" and _herdr.alive():
-        _herdr.activate(s)
-        return
     if _herdr.activate(s):
         return
     mod = AGENTS[s.agent]
@@ -220,7 +234,7 @@ def _session_button(s: AgentSession, blink_on: bool = True) -> Button:
         header=s.project,
         title=s.title or AGENT_LABEL[s.agent],
         sub=" · ".join(x for x in (s.model, s.branch if s.title else "") if x) or AGENT_LABEL[s.agent],
-        ratio=s.context,
+        ratio=None if s.context is None else round(s.context, 2),
         footer=footer,
         dot="#ffffff" if bg == color else color,
         bg=bg, fg=fg, muted=muted, accent=bar, track=track,
@@ -235,31 +249,48 @@ class Dashboard:
         self.deck.on_event = self.on_event
         self.pool = ThreadPoolExecutor(max_workers=4)
         self.session_pool = ThreadPoolExecutor(max_workers=4)
+        self.focus_pool = ThreadPoolExecutor(max_workers=1)
+        self._focus_future = None
         self.stop = threading.Event()
         self.fetch_now = threading.Event()
         self.render_requested = threading.Event()
         self.render_lock = threading.Lock()
+        self.state_lock = threading.Lock()
 
         self.sessions: list[AgentSession] = []
         self.page = 0
         self.usages: dict = {}        # 에이전트 key → 한도 객체 (없으면 None)
         self.usage_stamp = 0          # 한도 데이터가 바뀔 때마다 증가
+        self.models: dict[str, str] = {}
+        self._optional_activity: dict[str, float] = {}
         self.show_used = False        # 한도 타일: False=남은 %, True=사용 %
         self.dynamic_key: str | None = None  # 하단 12번: 사용자가 고른 선택 에이전트
-        self._optional_cache_key: str | None = None
         # acks: 세션 key → 확인한 시각. baseline: 처음 실행 전에 끝난 세션은 확인한 것으로 본다
         self.acks, self.baseline = _load_state()
         _save_state(self.acks, self.baseline)
         self.blink_on = True
         self.loading = PacmanLoading(SESSIONS_PER_PAGE)
+        self.aquarium = Aquarium()
+        self.idle = False  # 첫 조회가 끝났는데 세션이 없음 → 어항
+        self.loaded = False  # 첫 세션 조회 완료. 그 전에만 픽맨을 보여준다
         self._states: dict[str, tuple] = {}
         self._session_futures = {}
         self._module_sessions = {}
         self._merge_future = None
+        self._merge_dirty = False
         self._session_due = {m.KEY: 0.0 for m in MODULES}
-        self._sig: tuple | None = None  # 마지막 전체 렌더 내용
-        self.pressed_at: dict[int, float] = {}
-        psutil.cpu_percent(interval=None)  # 다음 조회부터 현재 CPU 사용률을 반환하게 한다.
+        self._sent_buttons: dict[int, Button] = {}
+        self._sent_panel: bytes | None = None
+        self._sent_aqua = False
+        self._render_deferred = False
+        self._panel_sig: tuple | None = None
+        self._panel_png: bytes | None = None
+        self._quota_sig: tuple | None = None
+        self._quota_buttons: dict[int, Button] = {}
+        self._visible_sessions: list[AgentSession] = []
+        self._pressed_sessions: dict[int, AgentSession] = {}
+        self._stats_at = 0.0
+        self._cpu = self._memory = 0.0
         self._process = psutil.Process(os.getpid())
         self._process.cpu_percent(interval=None)
         self._cpu_samples: list[float] = []
@@ -275,31 +306,49 @@ class Dashboard:
         if ev.kind != "button":
             return
         if ev.action == "press":
-            self.pressed_at[ev.index] = time.time()
+            if ev.index < SESSIONS_PER_PAGE:
+                with self.state_lock:
+                    if ev.index < len(self._visible_sessions):
+                        self._pressed_sessions[ev.index] = self._visible_sessions[ev.index]
+                    else:
+                        self._pressed_sessions.pop(ev.index, None)
             return
         if ev.action != "release":
             return
-        self.pressed_at.pop(ev.index, None)
 
         if ev.index < SESSIONS_PER_PAGE:
-            i = self.page * SESSIONS_PER_PAGE + ev.index
-            if i < len(self.sessions):
-                s = self.sessions[i]
+            with self.state_lock:
+                s = self._pressed_sessions.pop(ev.index, None)
+                if s is None:
+                    return
                 self.acks[s.key] = time.time()
-                _save_state(self.acks, self.baseline)
-                s.seen = True
-                _focus(s)
-                self.request_render()
+                for current in self.sessions:
+                    if current.key == s.key and current.mtime == s.mtime:
+                        current.seen = True
+                        break
+                acks = dict(self.acks)
+            if self._focus_future is not None:
+                self._focus_future.cancel()
+            self._focus_future = self.focus_pool.submit(self._open_session, s, acks)
+            self.request_render()
         elif ev.index == NEXT_BUTTON:
-            self.page = (self.page + 1) % self.total_session_pages
+            with self.state_lock:
+                self.page = (self.page + 1) % self.total_session_pages
             self.request_render()
         elif ev.index in LIMIT_BUTTONS:
             if ev.index == DYNAMIC_LIMIT_BUTTON:
                 self._cycle_optional()
             else:
                 self.show_used = not self.show_used
+                self.fetch_now.set()
             self.request_render()
-            self.fetch_now.set()
+
+    def _open_session(self, session: AgentSession, acks: dict[str, float]) -> None:
+        _save_state(acks, self.baseline)
+        try:
+            _focus(session)
+        except Exception as e:
+            print(f"{datetime.now():%H:%M:%S} {session.agent} focus error: {e}", flush=True)
 
     def _optional_modules(self) -> list:
         return MODULES[2:]
@@ -310,18 +359,8 @@ class Dashboard:
             return None
         if self.dynamic_key:
             return next((m for m in options if m.KEY == self.dynamic_key), options[0])
-        if self._optional_cache_key:
-            return next((m for m in options if m.KEY == self._optional_cache_key), options[0])
-        available = next((m for m in options if self.usages.get(m.KEY) is not None), options[0])
-        self._optional_cache_key = available.KEY
-        return available
-
-    @staticmethod
-    def _activity_mtime(module) -> float:
-        try:
-            return float(module.activity_mtime())
-        except (AttributeError, OSError, TypeError, ValueError):
-            return 0.0
+        return max(options, key=lambda m: (
+            self._optional_activity.get(m.KEY, 0.0), self.usages.get(m.KEY) is not None))
 
     def _cycle_optional(self) -> None:
         options = self._optional_modules()
@@ -332,58 +371,70 @@ class Dashboard:
         self.dynamic_key = options[(pos + 1) % len(options)].KEY
 
     def fetch_sessions(self) -> None:
-        METRICS.add("session_refreshes")
         try:
             now = time.monotonic()
             for m in MODULES:
                 if m.KEY not in self._session_futures and now >= self._session_due[m.KEY]:
                     self._session_futures[m.KEY] = self.session_pool.submit(self._load_sessions, m)
-            completed = False
+                    METRICS.add("session_submissions")
             for key, future in list(self._session_futures.items()):
                 if not future.done():
                     continue
                 self._session_futures.pop(key, None)
                 self._session_due[key] = time.monotonic() + SESSION_SEC
                 try:
-                    self._module_sessions[key] = future.result()
+                    self._module_sessions[key], self.models[key] = future.result()
+                    self._optional_activity[key] = max(
+                        (s.mtime for s in self._module_sessions[key]), default=0.0)
                 except Exception as e:
                     print(f"{datetime.now():%H:%M:%S} {key} session error: {e}", flush=True)
-                completed = True
-            if self._merge_future is not None and self._merge_future.done():
-                try:
-                    self.sessions = self._merge_future.result()
-                except Exception as e:
-                    print(f"{datetime.now():%H:%M:%S} session merge error: {e}", flush=True)
-                self._merge_future = None
-            if completed and self._merge_future is None:
+                self._merge_dirty = True
+            if self._merge_future is not None:
+                future, loaded = self._merge_future
+                if future.done():
+                    self._merge_future = None
+                    self._apply_sessions(future.result(), loaded)
+            if self._merge_dirty and self._merge_future is None:
                 found = [s for items in self._module_sessions.values() for s in items]
-                self._merge_future = self.session_pool.submit(
-                    merge_sessions, found, dict(self.acks), self.baseline, 50)
-            if not completed and self.sessions:
-                return
-            # 상태 전환을 로그에 남긴다 (감지 문제 추적용)
-            states = {s.key: (s.state, s.agent, s.project, s.seen) for s in self.sessions}
-            for k, v in states.items():
-                if self._states.get(k, (None,))[0] != v[0]:
-                    print(f"{datetime.now():%H:%M:%S} {v[1]} {v[2]}: {v[0]}", flush=True)
-                    if v[0] == "running" or (v[0] == "needs_input" and not v[3]):
-                        self.page = 0  # 실행 중 세션은 1페이지 맨 앞에 온다: 다른 페이지를 보고 있으면 놓친다
-            self._states = states
-            if self.page >= self.total_session_pages:
-                self.page = max(0, self.total_session_pages - 1)
+                with self.state_lock:
+                    acks = dict(self.acks)
+                future = self.session_pool.submit(
+                    merge_sessions, found, acks, self.baseline, 50)
+                self._merge_future = future, all(self._session_due.values())
+                self._merge_dirty = False
         except Exception as e:
             print(f"{datetime.now():%H:%M:%S} session error: {e}", flush=True)
+
+    def _apply_sessions(self, sessions: list[AgentSession], loaded: bool) -> None:
+        with self.state_lock:
+            # 병합 도중 덱에서 확인한 완료 세션이 다시 나타나지 않게 한다.
+            sessions = [s for s in sessions if not (
+                s.is_waiting and s.mtime <= self.acks.get(s.key, 0.0))]
+            redraw = sessions != self.sessions or loaded != self.loaded
+            self.sessions = sessions
+            self.loaded = loaded
+            states = {s.key: (s.state, s.agent, s.project, s.seen) for s in self.sessions}
+            changed = [v for k, v in states.items() if self._states.get(k, (None,))[0] != v[0]]
+            if any(v[0] == "running" or (v[0] == "needs_input" and not v[3]) for v in changed):
+                self.page = 0
+            self.page = min(self.page, self.total_session_pages - 1)
+            self._states = states
+        for state, agent, project, _ in changed:
+            print(f"{datetime.now():%H:%M:%S} {agent} {project}: {state}", flush=True)
+        if redraw:
+            self.request_render()
 
     @staticmethod
     def _load_sessions(module):
         with METRICS.measure(f"sessions.{module.KEY}"):
-            return module.sessions()
+            return module.sessions(), _agent_model(module)
 
     def _usage_loop(self) -> None:
         """한도 조회는 느리므로 별도 스레드에서 돈다."""
         pending = {}
         next_due = {m.KEY: 0.0 for m in MODULES}
         backoff = {m.KEY: 5.0 for m in MODULES}
+        last_success = {}
         while not self.stop.is_set():
             now = time.monotonic()
             wanted = list(MODULES[:2])
@@ -391,17 +442,19 @@ class Dashboard:
                 wanted.append(optional)
             for m in wanted:
                 if m.KEY not in pending and now >= next_due[m.KEY]:
-                    pending[m.KEY] = (m, self.pool.submit(self._load_usage, m), now)
+                    pending[m.KEY] = self.pool.submit(self._load_usage, m)
 
-            for key, (m, future, started) in list(pending.items()):
+            for key, future in list(pending.items()):
                 if not future.done():
                     continue
                 pending.pop(key, None)
                 try:
                     self.usages[key] = future.result()
                     backoff[key] = 5.0
-                    next_due[key] = time.monotonic() + USAGE_SEC
+                    last_success[key] = time.monotonic()
+                    next_due[key] = last_success[key] + USAGE_SEC
                     self.usage_stamp += 1
+                    self.request_render()
                 except Exception as e:
                     delay = backoff[key]
                     backoff[key] = min(300.0, delay * 2)
@@ -410,24 +463,18 @@ class Dashboard:
 
             if self.fetch_now.wait(0.5):
                 self.fetch_now.clear()
-                for module in MODULES:
-                    refresh = getattr(module, "refresh", None)
-                    if refresh is not None:
-                        refresh()
-                for key in next_due:
-                    if key not in pending:
-                        next_due[key] = 0.0
+                for m in wanted:
+                    key = m.KEY
+                    if key in last_success and key not in pending and backoff[key] == 5.0:
+                        next_due[key] = min(next_due[key], last_success[key] + MANUAL_USAGE_SEC)
 
     @staticmethod
     def _load_usage(module):
         with METRICS.measure(f"usage.{module.KEY}"):
             return module.usage()
 
-    def _panel_rows(self) -> list[tuple]:
+    def _panel_rows(self, modules: list) -> list[tuple]:
         """넓은 패널용 (이름, 색, 한도 목록) — 에이전트당 한 줄."""
-        modules = list(MODULES[:2])
-        if (m := self._selected_optional()) is not None:
-            modules.append(m)
         rows = []
         for m in modules:
             METRICS.add(f"panel.before.{m.KEY}")
@@ -450,12 +497,9 @@ class Dashboard:
             METRICS.add(f"panel.after.{m.KEY}")
         return rows
 
-    def _limit_buttons(self) -> dict[int, Button]:
+    def _limit_buttons(self, modules: list, show_used: bool) -> dict[int, Button]:
         """하단 2칸 고정 + 1칸 선택 에이전트의 한도."""
         body: dict[int, Button] = {}
-        modules = list(MODULES[:2])
-        if (m := self._selected_optional()) is not None:
-            modules.append(m)
         for idx, m in zip(LIMIT_BUTTONS, modules):
             loaded = m.KEY in self.usages
             u = self.usages.get(m.KEY)
@@ -471,7 +515,7 @@ class Dashboard:
             bars = [
                 (l.short or l.label,
                  None if l.window.used_percent is None else
-                 (l.window.used_percent if self.show_used else 100 - l.window.used_percent) / 100,
+                 (l.window.used_percent if show_used else 100 - l.window.used_percent) / 100,
                  m.COLOR,
                  until(l.window.resets_at) if l.window.used_percent is not None else l.alt)
                 for l in _limits(u)
@@ -489,22 +533,22 @@ class Dashboard:
                     ls = known
                     bars = [
                         (l.short or l.label,
-                         (l.window.used_percent if self.show_used else 100 - l.window.used_percent) / 100,
+                         (l.window.used_percent if show_used else 100 - l.window.used_percent) / 100,
                          m.COLOR,
                          until(l.window.resets_at))
                         for l in ls
                     ]
                 longest = max(range(len(ls)), key=lambda i: ls[i].hours)
                 if m.KEY == "agy" and hasattr(u, "deck_weekly_title"):
-                    body[idx] = Button(header=f"{m.SHORT} {'사용' if self.show_used else '남음'}",
-                                       title=u.deck_weekly_title(self.show_used),
-                                       bars=bars, sub=_agent_model(m),
+                    body[idx] = Button(header=f"{m.SHORT} {'사용' if show_used else '남음'}",
+                                       title=u.deck_weekly_title(show_used),
+                                       bars=bars, sub=self.models.get(m.KEY, ""),
                                        bg=m.BG, fg="#ffffff", accent=m.COLOR,
                                        agent=m.KEY)
                 else:
                     body[idx] = _llm_tile(m.SHORT, m.COLOR, m.BG, bars,
-                                          sub=_agent_model(m), agent=m.KEY,
-                                          show_used=self.show_used,
+                                          sub=self.models.get(m.KEY, ""), agent=m.KEY,
+                                          show_used=show_used,
                                           main=bars[longest][1])
             elif u is None and idx == DYNAMIC_LIMIT_BUTTON:
                 body[idx] = Button(header=m.SHORT, title="▶", sub="실행 필요",
@@ -519,105 +563,89 @@ class Dashboard:
         return body
 
     def _render_session_page(self) -> None:
-        METRICS.add("render.enter")
-        offset = self.page * SESSIONS_PER_PAGE
-        visible = self.sessions[offset: offset + SESSIONS_PER_PAGE]
-        METRICS.add("render.before_cpu")
-        cpu = psutil.cpu_percent(interval=None)
-        METRICS.add("render.after_cpu")
-        memory = psutil.virtual_memory().percent
-        METRICS.add("render.after_memory")
+        self._render_deferred = True
+        if self.deck.disconnected.is_set():
+            return
+        if self.deck.busy():
+            self.deck.stats["skip"] += 1
+            METRICS.add("render.deferred")
+            return
+        self._render_deferred = False
+
+        with self.state_lock:
+            page = self.page
+            pages = self.total_session_pages
+            offset = page * SESSIONS_PER_PAGE
+            visible = self.sessions[offset: offset + SESSIONS_PER_PAGE]
+
+        now = time.monotonic()
+        if now - self._stats_at >= 1:
+            self._cpu = psutil.cpu_percent(interval=None)
+            self._memory = psutil.virtual_memory().percent
+            self._stats_at = now
+        cpu, memory = self._cpu, self._memory
 
         opt = self._selected_optional()
-        METRICS.add("render.after_optional")
-        limit_mods = list(MODULES[:2]) + ([opt] if opt else [])
-        sig = ("sessions", self.page, self.total_session_pages, self.usage_stamp, self.show_used,
-               opt.KEY if opt else None,
-               tuple(_agent_model(m) for m in limit_mods),
-               self.loading.signature if not visible else None,
-               tuple((s.key, s.state, s.seen, s.project, s.title, s.model,
-                      None if s.context is None else round(s.context, 2),
-                      "" if s.is_running or s.needs_attention or s.is_waiting else s.age_text) for s in visible))
-        if sig == self._sig:
-            partial_updates: dict[int, Button] = {}
-            stats_sig = (round(cpu), round(memory))
-            if stats_sig != getattr(self, "_stats_sig", None):
-                self._stats_sig = stats_sig
-                partial_updates[NEXT_BUTTON] = Button(
-                    title="→", stats=[("CPU", f"{cpu:.0f}%"), ("MEM", f"{memory:.0f}%")],
-                    sub=f"{self.page + 1}/{self.total_session_pages}",
-                    bg="#1a1b26" if self.total_session_pages > 1 else "#0c0d14",
-                    fg="#ffffff" if self.total_session_pages > 1 else "#a9b1d6",
-                )
-            # 내용은 그대로: 미확인 완료 타일만 깜박임 상태가 바뀔 때 부분 갱신한다
-            if self.blink_on != getattr(self, "_last_blink_on", None):
-                self._last_blink_on = self.blink_on
-                for i, s in enumerate(visible):
-                    if s.needs_attention or s.is_waiting:
-                        partial_updates[i] = _session_button(s, self.blink_on)
-            if partial_updates:
-                self.deck.set_buttons(partial_updates, partial=True)
-            return
-        loading_only = (
-            self._sig is not None
-            and not visible
-            and sig[:7] == self._sig[:7]
-            and sig[8:] == self._sig[8:]
-        )
-        previous_loading = self._sig[7] if self._sig is not None else None
-        previous_stats_sig = getattr(self, "_stats_sig", None)
-        stats_sig = (round(cpu), round(memory))
-        self._sig = sig
-        self._stats_sig = stats_sig
-        self._last_blink_on = self.blink_on
-        METRICS.add("render.after_signature")
+        modules = list(MODULES[:2]) + ([opt] if opt else [])
+        panel_sig = (self.usage_stamp, opt.KEY if opt else None, int(time.time() // 60))
+        if panel_sig != self._panel_sig:
+            self._panel_png = render_usage_panel_wide(self._panel_rows(modules))
+            self._panel_sig = panel_sig
 
-        if loading_only:
-            changed = {self.loading.index - 1, self.loading.index, self.loading.index + 1}
-            if previous_loading is not None:
-                prev_idx = previous_loading[0]
-                changed.update((prev_idx - 1, prev_idx, prev_idx + 1))
-            partial_updates = {
-                i: self.loading.button(i) for i in changed if 0 <= i < SESSIONS_PER_PAGE
-            }
-            if stats_sig != previous_stats_sig:
-                pages = self.total_session_pages
-                partial_updates[NEXT_BUTTON] = Button(
-                    title="→",
-                    stats=[("CPU", f"{cpu:.0f}%"), ("MEM", f"{memory:.0f}%")],
-                    sub=f"{self.page + 1}/{pages}",
-                    bg="#1a1b26" if pages > 1 else "#0c0d14",
-                    fg="#ffffff" if pages > 1 else "#a9b1d6",
-                )
-            self.deck.set_buttons(partial_updates, partial=True)
-            return
+        show_used = self.show_used
+        quota_sig = (panel_sig, show_used, tuple(self.models.get(m.KEY, "") for m in modules))
+        if quota_sig != self._quota_sig:
+            self._quota_buttons = self._limit_buttons(modules, show_used)
+            self._quota_sig = quota_sig
 
-        body: dict[int, Button] = {}
-        for i in range(SESSIONS_PER_PAGE):
-            if i < len(visible):
-                body[i] = _session_button(visible[i], self.blink_on)
-            elif not visible:
-                body[i] = self.loading.button(i)
-            else:
-                body[i] = Button(bg="#0c0d14")
+        aqua = self.idle and not visible
+        if aqua:
+            body = self.aquarium.buttons(cpu, memory)
+        else:
+            body = {}
+            for i in range(SESSIONS_PER_PAGE):
+                if i < len(visible):
+                    body[i] = _session_button(visible[i], self.blink_on)
+                elif not visible and not self.loaded:
+                    body[i] = self.loading.button(i)
+                else:
+                    body[i] = Button(bg="#0c0d14")
+            body[NEXT_BUTTON] = Button(
+                title="→", stats=[("CPU", f"{cpu:.0f}%"), ("MEM", f"{memory:.0f}%")],
+                sub=f"{page + 1}/{pages}",
+                bg="#1a1b26" if pages > 1 else "#0c0d14",
+                fg="#ffffff" if pages > 1 else "#a9b1d6",
+            )
+        body.update(self._quota_buttons)
+        changed = {i: btn for i, btn in body.items() if btn != self._sent_buttons.get(i)}
+        full = (self._panel_png != self._sent_panel or self.deck.screen_timed_out()
+                or aqua != self._sent_aqua)
+        if full:
+            updates = body
+        elif aqua and changed:
+            # 어항은 부분 갱신하면 검정 화면이 깜박인다.
+            updates = {i: btn for i, btn in body.items() if i < LIMIT_BUTTONS[0]}
+            updates.update(changed)
+        else:
+            updates = changed
 
-        pages = self.total_session_pages
-        body[NEXT_BUTTON] = Button(
-            title="→",
-            stats=[("CPU", f"{cpu:.0f}%"), ("MEM", f"{memory:.0f}%")],
-            sub=f"{self.page + 1}/{pages}",
-            bg="#1a1b26" if pages > 1 else "#0c0d14",
-            fg="#ffffff" if pages > 1 else "#a9b1d6",
-        )
-        body.update(self._limit_buttons())
-        METRICS.add("render.after_buttons")
+        if not updates:
+            self._set_visible_sessions(visible)
+        elif self.deck.set_buttons(updates, partial=not full and not aqua,
+                                   small_png=self._panel_png if full else None,
+                                   on_ack=lambda: self._screen_ack(visible)):
+            self._sent_buttons = body
+            self._sent_panel = self._panel_png
+            self._sent_aqua = aqua
 
-        rows = self._panel_rows()
-        METRICS.add("render.after_rows")
-        small = render_usage_panel_wide(rows)
-        METRICS.add("render.after_panel")
-        self.deck.set_buttons(body, small_png=small)
-        METRICS.add("render.after_d200_queue")
+    def _set_visible_sessions(self, sessions: list[AgentSession]) -> None:
+        with self.state_lock:
+            self._visible_sessions = sessions
+
+    def _screen_ack(self, sessions: list[AgentSession]) -> None:
+        self._set_visible_sessions(sessions)
+        if self._render_deferred:
+            self.request_render()
 
     def render(self) -> None:
         METRICS.add("renders")
@@ -669,8 +697,19 @@ class Dashboard:
         except (OSError, psutil.Error):
             pass
 
+    def _log_usb(self) -> None:
+        """10초 동안의 USB 통계. 어항이 돌거나 이상이 있을 때만 남긴다."""
+        stats, self.deck.stats = self.deck.stats, type(self.deck.stats)()
+        if not (self.idle or stats["fail"] or stats["drop"] or stats["ack_timeout"]
+                or stats["write_max_ms"] >= 1000):
+            return
+        received = {k: v for k, v in stats.items() if k.startswith("in_")}
+        _log_event(f"USB {'어항' if self.idle else '세션'} full={stats['full']} partial={stats['partial']}"
+                   f" KB={stats['bytes'] // 1024} packets={stats['packets']}"
+                   f" write_max={stats['write_max_ms']}ms fail={stats['fail']} drop={stats['drop']} skip={stats['skip']}"
+                   f" ack_timeout={stats['ack_timeout']} 수신={received}")
+
     def run(self) -> None:
-        global _exit_reason
         self.deck.start()
         self.deck.set_brightness(BRIGHTNESS)
         self.deck.set_small_window(mode=SMALL_BACKGROUND)
@@ -679,46 +718,99 @@ class Dashboard:
         threading.Thread(target=self._usage_loop, daemon=True).start()
         threading.Thread(target=self._render_loop, name="agentmon-render", daemon=True).start()
         tick = 0
-        while not self.stop.is_set() and not self.deck.disconnected.is_set():
-            if self.deck.write_stalled():
-                _log_event(f"D200 쓰기 {WRITE_STALL_SEC:.0f}초 이상 정지, 내부 재연결 시작")
-                if self.deck.reconnect():
+        reconnect_after = 0.0
+        reconnect_delay = 1.0
+        while not self.stop.is_set():
+            stalled = self.deck.write_stalled()
+            if (stalled or self.deck.disconnected.is_set()) and time.monotonic() >= reconnect_after:
+                reason = f"쓰기 {WRITE_STALL_SEC:.0f}초 이상 정지" if stalled else "연결 끊김"
+                _log_event(f"D200 {reason}, 내부 재연결 시작"
+                           f" (입력 없음 {_idle_sec()}초, 세션 {len(self.sessions)}개)")
+                with self.render_lock:
+                    reconnected = self.deck.reconnect()
+                    if reconnected:
+                        with self.state_lock:
+                            self._visible_sessions = []
+                            self._pressed_sessions.clear()
+                        self.deck.set_brightness(BRIGHTNESS)
+                        self.deck.set_small_window(mode=SMALL_BACKGROUND)
+                        self._sent_buttons.clear()
+                        self._sent_panel = None
+                if reconnected:
                     _log_event("D200 내부 재연결 완료")
-                    self.deck.set_brightness(BRIGHTNESS)
-                    self.deck.set_small_window(mode=SMALL_BACKGROUND)
-                    self._sig = None
-                    self._stats_sig = None
-                    self._last_blink_on = None
+                    reconnect_delay = 1.0
+                    reconnect_after = time.monotonic() + reconnect_delay
                     self.request_render()
                 else:
-                    _log_event("D200 내부 재연결 실패")
-                    break
-            if tick % int(SESSION_SEC / ANIMATION_SEC) == 0:
-                self.fetch_sessions()
-            loading_changed = not self.sessions
+                    _log_event(f"D200 내부 재연결 실패, {reconnect_delay:.0f}초 뒤 재시도")
+                    reconnect_after = time.monotonic() + reconnect_delay
+                    reconnect_delay = min(30.0, reconnect_delay * 2)
+            self.fetch_sessions()
+            loading_changed = not self.sessions and not self.loaded
+            idle = not self.sessions and self.loaded
+            if idle != self.idle:
+                _log_event("어항 시작" if idle else f"어항 종료 (세션 {len(self.sessions)}개)")
+            self.idle = idle
             self.loading.tick(loading_changed)
+            if self.idle:
+                self.aquarium.tick()
             blink_changed = tick % int(BLINK_SEC / ANIMATION_SEC) == 0
             if blink_changed:
                 self.blink_on = not self.blink_on
-            if loading_changed or blink_changed or tick % int(SESSION_SEC / ANIMATION_SEC) == 0:
+            if loading_changed or self.idle or blink_changed:
                 self.request_render()
             self._performance_tick()
             now = time.monotonic()
             if now - self._runtime_last >= 10:
                 _write_runtime("running")
                 self._runtime_last = now
+                self._log_usb()
             tick += 1
             self.stop.wait(ANIMATION_SEC)
 
         self.deck.close()
-        if self.deck.disconnected.is_set():
-            _exit_reason = "D200 장치 연결 끊김"
-            _log_event(_exit_reason)
-            raise SystemExit(1)
+        self.focus_pool.shutdown(wait=False)
+
+
+def _already_running() -> bool:
+    """감시 프로세스는 하나만 둔다. 둘이 D200 에 같이 쓰면 전송 패킷이 섞인다."""
+    if os.name != "nt":
+        return False
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.CreateMutexW.restype = ctypes.c_void_p
+    handle = kernel.CreateMutexW(None, False, "agentmon-dashboard")
+    # 핸들은 닫지 않는다: 프로세스가 끝날 때 풀린다. 관리자 권한 쪽이 먼저면 handle 이 없다.
+    return not handle or ctypes.get_last_error() == 183  # ERROR_ALREADY_EXISTS
+
+
+def _supervise() -> None:
+    """대시보드를 자식 프로세스로 돌리고, 비정상 종료하면 다시 띄운다.
+
+    네이티브 크래시는 자식 안에서 기록할 수 없어 여기서 종료 코드를 남긴다.
+    """
+    delay = 5
+    while True:
+        started = time.monotonic()
+        try:
+            with open(LOG_PATH, "a", encoding="utf-8") as log:
+                code = subprocess.call(
+                    [sys.executable, "-u", "-X", "utf8", os.path.abspath(__file__), "--child"],
+                    stdout=log, stderr=log, creationflags=0x08000000 if os.name == "nt" else 0)
+            if code == 0:
+                return
+            if time.monotonic() - started > 60:
+                delay = 5
+            _log_event(f"대시보드 비정상 종료 (exit_code={code & 0xFFFFFFFF:#x}), {delay}초 뒤 다시 시작")
+            time.sleep(delay)
+        except KeyboardInterrupt:
+            return
+        delay = min(delay * 2, 60)
 
 
 def main() -> None:
     global _exit_reason
+    atexit.register(_log_process_exit)
+    faulthandler.enable()  # 네이티브 크래시 때 파이썬 스택을 로그에 남긴다
     _start_runtime_log()
     try:
         dash = Dashboard()
@@ -747,4 +839,10 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    if "--child" in sys.argv:
+        # 물려받은 핸들은 덧붙이기 모드가 아니라서 _log_event 가 쓴 줄을 덮어쓴다: 직접 다시 연다
+        sys.stdout = sys.stderr = open(LOG_PATH, "a", encoding="utf-8", buffering=1)
+        main()
+    elif not _already_running():
+        os.makedirs(os.path.dirname(LOG_PATH), exist_ok=True)
+        _supervise()

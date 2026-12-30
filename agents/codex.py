@@ -14,6 +14,7 @@ import re
 import sqlite3
 import subprocess
 import time
+from contextlib import closing
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 
@@ -35,6 +36,7 @@ CONFIG_TOML = f"{HOME}/.codex/config.toml"
 USAGEBAR = os.path.join(HOME, ".local", "bin", "usagebar.exe" if os.name == "nt" else "usagebar")
 LOOKBACK_SEC = 86400  # 이보다 오래 갱신 없는 스레드는 세션으로 보지 않는다
 STALE_SEC = 1800      # 실행 중인데 이 시간 동안 스레드 갱신이 없으면 완료로 간주
+_DB_CACHE_SEC = 10    # 열린 WAL에 파일 변경 시각이 늦게 반영되어도 다시 읽는다
 _sessions_cache: list[AgentSession] = []
 _sessions_cache_marker = None
 _sessions_cache_at = 0.0
@@ -47,6 +49,18 @@ _sessions_cache_at = 0.0
 
 def _db(path: str) -> sqlite3.Connection:
     return sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=2)
+
+
+def _db_marker(path: str) -> tuple:
+    return tuple(_file_marker(name) for name in (path, path + "-wal"))
+
+
+def _file_marker(path: str) -> tuple[int, int, int] | None:
+    try:
+        st = os.stat(path)
+        return st.st_ino, st.st_mtime_ns, st.st_size
+    except FileNotFoundError:
+        return None
 
 
 _ctx_cache: dict[str, tuple[int, float | None]] = {}
@@ -133,18 +147,22 @@ def sessions() -> list[AgentSession]:
     global _sessions_cache, _sessions_cache_marker, _sessions_cache_at
     alive = _alive()
     now = time.time()
+    checked_at = time.monotonic()
     try:
-        marker = tuple((os.stat(path).st_mtime_ns, os.stat(path).st_size)
-                       for path in (STATE_DB, HISTORY_DB))
+        state_marker = _db_marker(STATE_DB)
+        history_marker = _db_marker(HISTORY_DB)
     except OSError:
-        marker = None
-    if marker == _sessions_cache_marker:
+        return _sessions_cache
+    if state_marker[0] is None or history_marker[0] is None:
+        _sessions_cache_marker = None
+        _sessions_cache = []
+        return _sessions_cache
+    marker = (alive, state_marker, history_marker)
+    if marker == _sessions_cache_marker and checked_at - _sessions_cache_at < _DB_CACHE_SEC:
         return _sessions_cache
     out = []
     try:
-        st = _db(STATE_DB)
-        hi = _db(HISTORY_DB)
-        try:
+        with closing(_db(STATE_DB)) as st, closing(_db(HISTORY_DB)) as hi:
             threads = st.execute(
                 "SELECT id, cwd, updated_at, rollout_path, model, git_branch, name FROM threads WHERE archived = 0 AND updated_at > ?"
                 " AND COALESCE(thread_source, '') != 'subagent'",
@@ -172,14 +190,11 @@ def sessions() -> list[AgentSession]:
                     branch=branch or "", context=_context(rollout) if rollout else None,
                     seen=state == "done" and tid not in unread,
                 ))
-        finally:
-            st.close()
-            hi.close()
     except sqlite3.Error:
-        pass
+        return _sessions_cache
     _sessions_cache_marker = marker
     _sessions_cache = out
-    _sessions_cache_at = time.monotonic()
+    _sessions_cache_at = checked_at
     return out
 
 

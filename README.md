@@ -67,7 +67,7 @@ To restart: end the python process whose command line contains `dashboard.py`, t
 | Session tiles (0-8)  | Mark as seen and open that session (switches Herdr tab when Herdr is running)           |
 | Next (9)             | Next session page; from the last page back to page 1                                    |
 | Bottom tiles (10-11) | Fixed agent limits (5H and weekly bars). Press to switch remaining / used % and refresh |
-| Bottom tile (12)     | Cycles through remaining agents (Antigravity, Cursor…) with the same toggle             |
+| Bottom tile (12)     | Shows the most recently active optional agent. Press to cycle through the others       |
 
 ## Adding an agent
 

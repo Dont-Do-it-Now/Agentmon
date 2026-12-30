@@ -17,7 +17,9 @@ import threading
 import time
 import zipfile
 import queue
+from collections import Counter
 from dataclasses import dataclass
+from functools import lru_cache
 from typing import Callable
 
 from agents.metrics import METRICS
@@ -41,6 +43,8 @@ CMD_PARTIAL_UPDATE = 0x000D
 SMALL_BACKGROUND = 2  # 작은 창 모드: 배경 이미지
 IN_BUTTON = 0x0101
 IN_DEVICE_INFO = 0x0303
+IN_BUTTONS_ACK = 0x010B  # 덱이 버튼 화면 1장을 처리할 때마다 보낸다 (로그로 확인)
+ACK_WAIT_SEC = 5.0
 
 if os.name == "nt":
     _WIN_FONTS = os.path.join(os.environ.get("SystemRoot", "C:/Windows"), "Fonts")
@@ -51,6 +55,11 @@ BOLD_PATH = FONT_PATH.replace("malgun.ttf", "malgunbd.ttf")
 
 _ASSETS_DIR = os.path.join(os.path.dirname(__file__), "assets")
 
+# 화면을 그릴 때마다 글꼴·아이콘 파일을 다시 읽지 않는다
+_font = lru_cache(maxsize=64)(ImageFont.truetype)
+
+
+@lru_cache(maxsize=16)
 def _load_agent_icon(agent: str, size: int) -> Image.Image | None:
     """assets/<agent>.png 를 로드해 size x size RGBA로 반환. 없으면 None."""
     paths = [os.path.join(_ASSETS_DIR, f"{agent}.png")]
@@ -167,11 +176,11 @@ def _draw_status_icon(d: ImageDraw.ImageDraw, status: str,
 def _fit(d: ImageDraw.ImageDraw, text: str, size: int, max_w: int,
          path: str = FONT_PATH) -> ImageFont.FreeTypeFont:
     while size > 12:
-        f = ImageFont.truetype(path, size)
+        f = _font(path, size)
         if d.textlength(text, font=f) <= max_w:
             return f
         size -= 2
-    return ImageFont.truetype(path, size)
+    return _font(path, size)
 
 
 def _clip(d: ImageDraw.ImageDraw, text: str, font: ImageFont.FreeTypeFont, max_w: int) -> str:
@@ -190,20 +199,20 @@ def _render_session(d: ImageDraw.ImageDraw, btn: Button) -> None:
     if btn.dot:
         d.ellipse((pad, 18, pad + 8, 26), fill=btn.dot)
         x += 16
-    head = ImageFont.truetype(BOLD_PATH, 18)
+    head = _font(BOLD_PATH, 18)
     d.text((x, 22), _clip(d, btn.header, head, ICON - pad - x), font=head,
            fill=btn.header_fg or btn.fg, anchor="lm")
     if btn.title:
         f = _fit(d, btn.title, 30, w, BOLD_PATH)
         if f.size < 24:  # 너무 작아지면 24 로 두고 말줄임
-            f = ImageFont.truetype(BOLD_PATH, 24)
+            f = _font(BOLD_PATH, 24)
         d.text((ICON / 2, 64), _clip(d, btn.title, f, w), font=f, fill=btn.fg, anchor="mm")
     if btn.sub:
-        f = ImageFont.truetype(FONT_PATH, 17)
+        f = _font(FONT_PATH, 17)
         d.text((ICON / 2, 98), _clip(d, btn.sub, f, w), font=f, fill=btn.muted, anchor="mm")
     if btn.ratio is not None:
         r = max(0.0, min(1.0, btn.ratio))
-        f = ImageFont.truetype(FONT_PATH, 15)
+        f = _font(FONT_PATH, 15)
         d.text((pad, 126), "컨텍스트", font=f, fill=btn.muted, anchor="lm")
         d.text((ICON - pad, 126), f"{r * 100:.0f}%", font=f, fill=btn.fg, anchor="rm")
         d.rounded_rectangle((pad, 138, ICON - pad, 146), 4, fill=btn.track)
@@ -215,7 +224,7 @@ def _render_session(d: ImageDraw.ImageDraw, btn: Button) -> None:
 
 
 def _render_bars(d: ImageDraw.ImageDraw, btn: Button) -> None:
-    lab = ImageFont.truetype(FONT_PATH, 18 if btn.agent else 19)
+    lab = _font(FONT_PATH, 18 if btn.agent else 19)
     if btn.agent:
         # 왼쪽 아이콘 + 오른쪽 텍스트
         icon_size, ix, iy = 42, 10, 6
@@ -234,8 +243,8 @@ def _render_bars(d: ImageDraw.ImageDraw, btn: Button) -> None:
     if btn.title:
         title_lines = btn.title.splitlines()
         if btn.agent and len(title_lines) == 2:
-            label_font = ImageFont.truetype(FONT_PATH, 16)
-            value_font = ImageFont.truetype(BOLD_PATH, 32)
+            label_font = _font(FONT_PATH, 16)
+            value_font = _font(BOLD_PATH, 32)
             parts = [title.split(" ", 1) for title in title_lines]
             for center, (label, value) in zip((ICON * 0.24, ICON * 0.76), parts):
                 gap = 4
@@ -250,7 +259,7 @@ def _render_bars(d: ImageDraw.ImageDraw, btn: Button) -> None:
             y, step, bar_h = 104, 24, 12
         else:
             big_size = (38 if len(btn.title) <= 4 else 30) if btn.agent else (46 if len(btn.title) <= 4 else 34)
-            big = ImageFont.truetype(BOLD_PATH if btn.agent else FONT_PATH, big_size)
+            big = _font(BOLD_PATH if btn.agent else FONT_PATH, big_size)
             d.text((ICON / 2, 70), btn.title, font=big, fill=btn.fg, anchor="mm")
             y, step, bar_h = (104, 24, 12) if btn.agent else (112, 26, 14)
     else:
@@ -281,21 +290,21 @@ def _render_bars(d: ImageDraw.ImageDraw, btn: Button) -> None:
 
 def _render_stats(d: ImageDraw.ImageDraw, btn: Button) -> None:
     """CPU·메모리 상태 타일: 두 줄의 큰 수치와 하단 페이지 이동."""
-    label_font = ImageFont.truetype(FONT_PATH, 22)
-    value_font = ImageFont.truetype(BOLD_PATH, 40)
+    label_font = _font(FONT_PATH, 22)
+    value_font = _font(BOLD_PATH, 40)
     for y, (label, value) in zip((43, 91), btn.stats or []):
         d.text((14, y), label, font=label_font, fill="#a9b1d6", anchor="lm")
         d.text((182, y), value, font=value_font, fill="#ffffff", anchor="rm")
-    d.text((ICON / 2, 143), btn.title, font=ImageFont.truetype(BOLD_PATH, 34),
+    d.text((ICON / 2, 143), btn.title, font=_font(BOLD_PATH, 34),
            fill=btn.fg, anchor="mm")
     if btn.sub:
-        d.text((ICON / 2, 180), btn.sub, font=ImageFont.truetype(FONT_PATH, 20),
+        d.text((ICON / 2, 180), btn.sub, font=_font(FONT_PATH, 20),
                fill=btn.fg, anchor="mm")
 
 
 def _render_loading(d: ImageDraw.ImageDraw, btn: Button) -> None:
     """빈 세션 페이지에 표시하는 픽맨 로딩 애니메이션 (타일 간 연속 이동)."""
-    text_font = ImageFont.truetype(BOLD_PATH, 30)
+    text_font = _font(BOLD_PATH, 30)
     if btn.loading_char and btn.loading_index not in btn.loading_eaten:
         d.text((ICON / 2, 104), btn.loading_char,
                font=text_font, fill="#a9b1d6", anchor="mm")
@@ -351,8 +360,8 @@ def render_icon(btn: Button) -> bytes:
         buf = io.BytesIO()
         img.save(buf, "PNG")
         return buf.getvalue()
-    big = ImageFont.truetype(FONT_PATH, 52 if len(btn.title) <= 5 else 34)
-    small = ImageFont.truetype(FONT_PATH, 24)
+    big = _font(FONT_PATH, 52 if len(btn.title) <= 5 else 34)
+    small = _font(FONT_PATH, 24)
     if btn.agent:
         icon_size, ix, iy = 54, 10, 8
         icon_img = _load_agent_icon(btn.agent, icon_size)
@@ -432,9 +441,15 @@ class D200:
         self._lock = threading.Lock()
         self._stop = threading.Event()
         self.disconnected = threading.Event()
-        self._write_queue: queue.Queue[list[bytes]] = queue.Queue(maxsize=32)
+        self._write_queue: queue.Queue[tuple[list[bytes], bool]] = queue.Queue(maxsize=32)
         self._write_started_at = 0.0
         self._write_in_flight = False
+        self.stats: Counter = Counter()  # 진단용: 대시보드가 주기적으로 읽고 비운다
+        self._screen_packets: list[bytes] | None = None
+        self._screen_written_at = 0.0
+        self._screen_retried = False
+        self._screen_ack: Callable[[], None] | None = None
+        self._screen_lock = threading.Lock()
         self._writer = threading.Thread(
             target=self._write_loop,
             args=(self.dev, self._lock, self._stop, self._write_queue),
@@ -442,8 +457,8 @@ class D200:
             daemon=True,
         )
         self._writer.start()
+        self._reader: threading.Thread | None = None
         self._small = "1|0|0|00:00:00|0"
-        self._last_buttons: tuple[int, bytes] | None = None
         self.on_event: Callable[[InputEvent], None] | None = None
         self.on_info: Callable[[str], None] | None = None
 
@@ -456,37 +471,49 @@ class D200:
         dev.open_path(info["path"])
         return dev
 
-    def _write(self, packets: list[bytes]) -> None:
+    def _write(self, packets: list[bytes], screen: bool = False) -> bool:
+        if self._stop.is_set():
+            return False
         try:
-            self._write_queue.put_nowait(packets)
+            self._write_queue.put_nowait((packets, screen))
         except queue.Full:
-            # 최신 화면이 이전 화면보다 중요하므로 오래된 전송 묶음을 버린다.
-            try:
-                self._write_queue.get_nowait()
-            except queue.Empty:
-                pass
-            try:
-                self._write_queue.put_nowait(packets)
-            except queue.Full:
-                pass
+            self.stats["drop"] += 1
+            return False
+        return True
 
     def _write_loop(self, dev, lock: threading.Lock, stop: threading.Event,
-                    write_queue: queue.Queue[list[bytes]]) -> None:
+                    write_queue: queue.Queue[tuple[list[bytes], bool]]) -> None:
         while not stop.is_set():
             try:
-                packets = write_queue.get(timeout=0.5)
+                packets, screen = write_queue.get(timeout=0.5)
             except queue.Empty:
                 continue
             if stop is self._stop:
                 self._write_started_at = time.monotonic()
                 self._write_in_flight = True
+            started = time.monotonic()
             try:
                 with lock:
                     for p in packets:
                         if stop.is_set():
                             return
-                        dev.write(b"\x00" + p)
-            except (OSError, ValueError):
+                        # hidapi 는 실패해도 예외 없이 음수를 돌려줄 수 있다
+                        if dev.write(b"\x00" + p) < 0:
+                            # 일부 패킷만 전송된 화면은 재연결 뒤 전체를 복원한다.
+                            self.stats["fail"] += 1
+                            if stop is self._stop:
+                                self.disconnected.set()
+                            stop.set()
+                            return
+                        self.stats["packets"] += 1
+                if screen:
+                    with self._screen_lock:
+                        if not stop.is_set() and self._screen_packets is packets:
+                            self._screen_written_at = time.monotonic()
+                self.stats["write_max_ms"] = max(
+                    self.stats["write_max_ms"], int((time.monotonic() - started) * 1000))
+            except (OSError, ValueError) as e:
+                print(f"{time.strftime('%H:%M:%S')} D200 쓰기 오류: {e}", flush=True)
                 if stop is self._stop:
                     self.disconnected.set()
                 stop.set()
@@ -495,24 +522,38 @@ class D200:
                 if stop is self._stop:
                     self._write_in_flight = False
 
+    def busy(self) -> bool:
+        """보낸 화면을 덱이 아직 처리하지 못했는지. 응답이 없으면 ACK_WAIT_SEC 뒤 다시 시도한다."""
+        with self._screen_lock:
+            return self._screen_packets is not None and (
+                not self._screen_written_at or time.monotonic() - self._screen_written_at < ACK_WAIT_SEC)
+
+    def screen_timed_out(self) -> bool:
+        with self._screen_lock:
+            return bool(self._screen_written_at
+                        and time.monotonic() - self._screen_written_at >= ACK_WAIT_SEC)
+
     def write_stalled(self) -> bool:
-        """USB 쓰기가 장시간 끝나지 않아 화면이 고정된 상태인지 반환한다."""
-        return (
-            self._write_in_flight
-            and time.monotonic() - self._write_started_at >= WRITE_STALL_SEC
-        )
+        """USB 쓰기가 장시간 끝나지 않았는지 반환한다."""
+        return self._write_in_flight and time.monotonic() - self._write_started_at >= WRITE_STALL_SEC
 
     def reconnect(self) -> bool:
         """현재 프로세스 안에서 정지한 HID 핸들을 닫고 D200을 다시 연결한다."""
         old_stop = self._stop
         old_dev = self.dev
         old_writer = self._writer
-        old_stop.set()
-        try:
-            old_dev.close()
-        except (OSError, ValueError):
-            pass
-        old_writer.join(0.5)
+        if old_dev is not None:
+            with self._screen_lock:
+                old_stop.set()
+                self._screen_packets = None
+                self._screen_written_at = 0.0
+                self._screen_retried = False
+                self._screen_ack = None
+            # 쓰기·읽기 중인 핸들은 두 스레드가 종료된 뒤 닫는다.
+            threading.Thread(
+                target=self._retire, args=(old_dev, old_writer, self._reader), daemon=True
+            ).start()
+            self.dev = None
 
         try:
             new_dev = self._open_device()
@@ -527,7 +568,6 @@ class D200:
         self._write_queue = queue.Queue(maxsize=32)
         self._write_started_at = 0.0
         self._write_in_flight = False
-        self._last_buttons = None
         self._writer = threading.Thread(
             target=self._write_loop,
             args=(self.dev, self._lock, self._stop, self._write_queue),
@@ -537,6 +577,16 @@ class D200:
         self._writer.start()
         self.start()
         return True
+
+    @staticmethod
+    def _retire(dev, *threads: threading.Thread | None) -> None:
+        for t in threads:
+            if t is not None:
+                t.join()
+        try:
+            dev.close()
+        except (OSError, ValueError):
+            pass
 
     def send(self, cmd: int, data: bytes) -> None:
         self._write([_frame(cmd, len(data), data)])
@@ -548,26 +598,51 @@ class D200:
         self._small = f"{mode}|{cpu}|{mem}|{time.strftime('%H:%M:%S')}|{gpu}"
         self.send(CMD_SMALL_WINDOW, self._small.encode())
 
-    def set_buttons(self, buttons: dict[int, Button], partial: bool = False, small_png: bytes | None = None) -> None:
+    def set_buttons(self, buttons: dict[int, Button], partial: bool = False,
+                    small_png: bytes | None = None, on_ack: Callable[[], None] | None = None) -> bool:
         payload = build_zip(buttons, small_png)
         cmd = CMD_PARTIAL_UPDATE if partial else CMD_SET_BUTTONS
-        marker = (cmd, payload)
-        if marker == self._last_buttons:
-            return
-        self._last_buttons = marker
-        METRICS.add("d200_button_transfers")
         first = payload[: PACKET - HEADER]
         packets = [_frame(cmd, len(payload), first)]
         for off in range(PACKET - HEADER, len(payload), PACKET):
             packets.append(payload[off : off + PACKET].ljust(PACKET, b"\x00"))
-        self._write(packets)
+        with self._screen_lock:
+            if self._screen_packets is not None:
+                if not self._screen_written_at or time.monotonic() - self._screen_written_at < ACK_WAIT_SEC:
+                    return False
+                if self._screen_retried:
+                    self.stats["ack_timeout"] += 1
+                    self.disconnected.set()
+                    self._stop.set()
+                    return False
+            if not self._write(packets, screen=True):
+                return False
+            self._screen_retried = self._screen_packets is not None
+            self._screen_packets = packets
+            self._screen_written_at = 0.0
+            self._screen_ack = on_ack
+        METRICS.add("d200_button_transfers")
+        self.stats["partial" if partial else "full"] += 1
+        self.stats["bytes"] += len(payload)
+        return True
 
-    def _parse(self, r: bytes) -> None:
+    def _parse(self, r: bytes, stop: threading.Event) -> None:
         if len(r) < HEADER or r[0] != 0x7C or r[1] != 0x7C:
             return
         cmd = int.from_bytes(r[2:4], "big")
         length = int.from_bytes(r[4:8], "little")
         data = r[HEADER : HEADER + length]
+        self.stats[f"in_{cmd:04x}"] += 1  # 덱이 보내온 것
+        if cmd == IN_BUTTONS_ACK:
+            with self._screen_lock:
+                if stop.is_set():
+                    return
+                if self._screen_ack is not None:
+                    self._screen_ack()
+                    self._screen_ack = None
+                self._screen_packets = None
+                self._screen_written_at = 0.0
+                self._screen_retried = False
         if cmd == IN_BUTTON and len(data) >= 4:
             kind = "encoder" if data[2] == 0x02 else "button"
             action = {0x01: "press", 0x02: "left", 0x03: "right"}.get(data[3], "release")
@@ -585,8 +660,8 @@ class D200:
                     self.disconnected.set()
                 stop.set()
                 return
-            if r:
-                self._parse(bytes(r))
+            if r and not stop.is_set():
+                self._parse(bytes(r), stop)
 
     def _keepalive_loop(self, stop: threading.Event) -> None:
         while not stop.wait(5):
@@ -596,16 +671,20 @@ class D200:
             self.set_small_window(mode)
 
     def start(self) -> None:
-        threading.Thread(
+        self._reader = threading.Thread(
             target=self._read_loop, args=(self.dev, self._stop), daemon=True
-        ).start()
+        )
+        self._reader.start()
         threading.Thread(
             target=self._keepalive_loop, args=(self._stop,), daemon=True
         ).start()
 
     def close(self) -> None:
         self._stop.set()
-        try:
-            self._writer.join(0.2)
-        finally:
+        if self.dev is None:  # 재연결 실패: 옛 핸들은 _retire 가 닫는다
+            return
+        threads = [t for t in (self._writer, self._reader) if t is not None]
+        for t in threads:
+            t.join(0.2)
+        if not any(t.is_alive() for t in threads):
             self.dev.close()

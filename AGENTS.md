@@ -37,4 +37,5 @@ Ulanzi D200 덱(버튼 13개 + 458x196 넓은 패널)에 코딩 에이전트의 
 ## 실행
 - 실행: `run_silent.vbs` (→ `run_log.bat` → `.venv\Scripts\python.exe dashboard.py`), 로그는 `logs/dashboard.log`
 - 재시작: 명령줄에 `dashboard.py`가 있는 python 프로세스를 끝내고 `wscript.exe run_silent.vbs`
+- `dashboard.py`는 감시 프로세스이고 `--child`가 실제 대시보드다. 비정상 종료하면 다시 띄우므로, 끝낼 때는 두 프로세스를 모두 끝낸다.
 - 상태 전환(`running`/`done`)과 오류는 로그에 남는다.

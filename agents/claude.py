@@ -36,7 +36,6 @@ CRED = f"{HOME}/.claude/.credentials.json"
 # 데스크톱 앱의 세션 메타: lastFocusedAt(앱에서 연 시각), lastTurnEdgeAt(턴 끝난 시각), ms 단위
 APP_SESSIONS = os.path.join(os.environ.get("APPDATA", ""), "Claude", "claude-code-sessions")
 _sessions_cache: tuple[tuple, list[AgentSession]] = ((), [])
-_sessions_cache_at = 0.0
 BLOCK = timedelta(hours=5)
 
 _CLIENT_ID = "9d1c250a-e61b-44d9-88ed-5944d1962f5e"  # Claude Code 공개 OAuth client
@@ -156,9 +155,7 @@ def _app_viewed(host: str) -> bool:
 
 
 def sessions() -> list[AgentSession]:
-    global _sessions_cache, _sessions_cache_at
-    if time.monotonic() - _sessions_cache_at < 30:
-        return _sessions_cache[1]
+    global _sessions_cache
     files = glob.glob(SESSION_GLOB)
     try:
         marker = tuple((f, os.stat(f).st_mtime_ns, os.stat(f).st_size) for f in files)
@@ -191,7 +188,6 @@ def sessions() -> list[AgentSession]:
         except (OSError, ValueError, KeyError, TypeError):
             pass
     _sessions_cache = (marker, out)
-    _sessions_cache_at = time.monotonic()
     return out
 
 
@@ -290,7 +286,7 @@ def live() -> tuple[Window, Window] | None:
                 window(d.get("seven_day"), "utilization", "resets_at"))
         _save_usage_cache(last)
     except Exception as e:
-        print(f"{datetime.now():%H:%M:%S} claude usage error: {e}", flush=True)
+        print(f"{datetime.now():%H:%M:%S} claude usage error: {type(e).__name__}", flush=True)
         if cached:
             last = cached[1]
     _live_cache = (time.time(), last)
