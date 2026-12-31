@@ -41,9 +41,12 @@ BLOCK = timedelta(hours=5)
 _CLIENT_ID = "9d1c250a-e61b-44d9-88ed-5944d1962f5e"  # Claude Code 공개 OAuth client
 _LIVE_TTL = 120  # 사용량 API 는 자주 부르면 429
 _USAGE_CACHE_TTL = 130  # 재시작 직후 마지막 정상 한도를 즉시 표시 (live TTL+10s)
-# True 면 만료된 토큰을 refresh token 으로 갱신하고 .credentials.json 에 덮어쓴다
-TOKEN_REFRESH = True
+# True 면 만료된 토큰을 refresh token 으로 갱신하고 .credentials.json 에 덮어쓴다.
+# Claude Code 자체 갱신과 겹치면 refresh token 이 무효가 되어 로그아웃될 수 있어 기본은 끈다.
+# 꺼져 있으면 토큰이 만료된 동안 마지막 사용량을 그대로 보여주고, Claude Code 가 갱신하면 다시 조회한다.
+TOKEN_REFRESH = False
 _live_cache: tuple[float, tuple[Window, Window] | None] = (0.0, None)
+_token_expired = False
 _ccusage_cache: tuple[float, Window, Window, float | None] | None = None
 _CCUSAGE_TTL = 300
 
@@ -207,16 +210,23 @@ class ClaudeUsage:
     five_hour: Window = field(default_factory=Window)
     seven_day: Window = field(default_factory=Window)
     seven_day_cost: float | None = None
+    token_expired: bool = False
 
     @property
     def limits(self) -> list[Limit]:
         cost = f"${self.seven_day_cost:.1f}" if self.seven_day_cost is not None else ""
-        return [Limit("5H", self.five_hour, 5),
-                Limit("주간", self.seven_day, 168, alt=cost)]
+        # 토큰이 만료돼 보여줄 값이 전혀 없을 때 빈칸 대신 상태를 표시한다 (alt 는 사용률이 없을 때만 쓰인다)
+        expired = "토큰 만료" if self.token_expired else ""
+        return [Limit("5H", self.five_hour, 5, alt=expired),
+                Limit("주간", self.seven_day, 168, alt=cost or expired)]
 
     @property
     def note(self) -> str:
         return f"오늘 {self.today_messages}건" if self.today_messages else ""
+
+
+class TokenExpired(RuntimeError):
+    pass
 
 
 def _token() -> str:
@@ -225,7 +235,7 @@ def _token() -> str:
     o = cred["claudeAiOauth"]
     if o.get("expiresAt", 0) / 1000 < time.time() + 60:
         if not TOKEN_REFRESH:
-            raise RuntimeError("토큰 만료 (TOKEN_REFRESH 꺼짐)")
+            raise TokenExpired("토큰 만료 (TOKEN_REFRESH 꺼짐, Claude Code 가 갱신하면 다시 조회)")
         d = http_json(
             "https://platform.claude.com/v1/oauth/token",
             {"Content-Type": "application/json"},
@@ -266,7 +276,7 @@ def _save_usage_cache(limits: tuple[Window, Window]) -> None:
 
 def live() -> tuple[Window, Window] | None:
     """Anthropic OAuth 사용량 API 에서 (5시간, 주간) 한도를 조회. 실패 시 마지막 성공값."""
-    global _live_cache
+    global _live_cache, _token_expired
     at, last = _live_cache
     if time.time() - at < _LIVE_TTL:
         return last
@@ -285,6 +295,14 @@ def live() -> tuple[Window, Window] | None:
         last = (window(d.get("five_hour"), "utilization", "resets_at"),
                 window(d.get("seven_day"), "utilization", "resets_at"))
         _save_usage_cache(last)
+        _token_expired = False
+    except TokenExpired as e:
+        # 만료 상태가 이어지는 동안 같은 로그를 반복하지 않는다
+        if not _token_expired:
+            print(f"{datetime.now():%H:%M:%S} claude usage: {e}", flush=True)
+        _token_expired = True
+        if cached:
+            last = cached[1]
     except Exception as e:
         print(f"{datetime.now():%H:%M:%S} claude usage error: {type(e).__name__}", flush=True)
         if cached:
@@ -430,6 +448,7 @@ def usage(now: datetime | None = None) -> ClaudeUsage:
     lv = live()
     if lv:
         u.five_hour, u.seven_day = lv
+    u.token_expired = _token_expired
 
     # 실시간 조회도 스냅샷도 없을 때만 ccusage 로 추정 (5H 는 경과 시간 기준이라 부정확)
     if u.five_hour.used_percent is None or u.seven_day.used_percent is None:

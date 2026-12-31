@@ -83,7 +83,7 @@ See [AGENTS.md](AGENTS.md) for details.
 ## Notes
 
 - The Claude limit API returns 429 if called too often, so `agents/claude.py` caches it for 120 seconds.
-- `agents/claude.py` refreshes an expired Claude Code token and writes it back to `~/.claude/.credentials.json`.
+- `agents/claude.py` does not refresh the Claude Code token by default (`TOKEN_REFRESH = False`), because refreshing it alongside Claude Code can invalidate the refresh token and log you out. While the token is expired it keeps showing the last cached limits, or "토큰 만료" if none are cached, and resumes once Claude Code refreshes the token. Setting `TOKEN_REFRESH = True` makes it refresh the token itself and write it back to `~/.claude/.credentials.json`.
 - Tokens and CSRF values are never logged.
 
 ## License

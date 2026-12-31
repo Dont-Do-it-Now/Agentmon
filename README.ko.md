@@ -83,7 +83,7 @@ python -m venv .venv
 ## 참고
 
 - Claude 한도 API는 자주 부르면 429가 나서 `agents/claude.py`가 120초 캐시합니다.
-- `agents/claude.py`는 만료된 Claude Code 토큰을 갱신해 `~/.claude/.credentials.json`에 다시 씁니다.
+- `agents/claude.py`는 기본값(`TOKEN_REFRESH = False`)에서 Claude Code 토큰을 직접 갱신하지 않습니다. Claude Code와 동시에 갱신하면 refresh token이 무효가 되어 로그아웃될 수 있기 때문입니다. 토큰이 만료된 동안에는 마지막으로 캐시한 한도를, 캐시가 없으면 "토큰 만료"를 보여주고, Claude Code가 토큰을 갱신하면 다시 조회합니다. `TOKEN_REFRESH = True`로 바꾸면 직접 갱신해 `~/.claude/.credentials.json`에 다시 씁니다.
 - 토큰·CSRF 값은 로그에 남기지 않습니다.
 
 ## 라이선스
