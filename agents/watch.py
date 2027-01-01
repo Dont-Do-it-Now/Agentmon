@@ -198,18 +198,23 @@ class FileWatchManager:
         # Usage readers only scan logs modified within their declared window.
         # Retire expired parsed results without evicting any active working set.
         missing: set[str] = set()
-        for path in self._generation.keys() - self._files.keys():
+        unindexed_mtime: dict[str, int] = {}
+        # Tail readers also hold cached text but have no incremental generation
+        # entry. Check every unindexed cached path once, including aged-out files.
+        cached_paths = {key[0] for key in self._jsonl}
+        for path in cached_paths - self._files.keys():
             try:
-                os.stat(path)
+                unindexed_mtime[path] = os.stat(path).st_mtime_ns
             except FileNotFoundError:
                 missing.add(path)
             except OSError:
                 pass  # a transient access error is not proof of deletion
         for key, state in list(self._jsonl.items()):
             item = self._files.get(key[0])
+            modified = item.mtime_ns if item is not None else unindexed_mtime.get(key[0])
             if key[0] in missing or (
-                item is not None and state.retention_days is not None
-                and item.mtime_ns < int((now - state.retention_days * 86400) * 1_000_000_000)
+                modified is not None and state.retention_days is not None
+                and modified < int((now - state.retention_days * 86400) * 1_000_000_000)
             ):
                 self._jsonl.pop(key, None)
         if len(self._jsonl) > self._MAX_CONTENT_CACHE:
@@ -341,10 +346,12 @@ class FileWatchManager:
         except OSError:
             return state.records
 
-    def read_tail_cached(self, path: str, reader: Callable[[list[str]], object], size: int = 131072):
+    def read_tail_cached(self, path: str, reader: Callable[[list[str]], object], size: int = 131072,
+                         retention_days: int | None = None):
         key = (os.path.abspath(path), f"tail:{size}")
         with self._lock:
             state = self._jsonl.setdefault(key, _Jsonl())
+            state.retention_days = retention_days
         try:
             st = os.stat(path)
             marker = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
@@ -358,6 +365,11 @@ class FileWatchManager:
             state.identity = marker
             state.records[:] = [value]
             return value
+        except FileNotFoundError:
+            with self._lock:
+                if self._jsonl.get(key) is state:
+                    self._jsonl.pop(key, None)
+            return None
         except OSError:
             return None
 

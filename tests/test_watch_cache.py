@@ -236,6 +236,45 @@ class WatchCacheTests(unittest.TestCase):
                 self.assertNotIn(str(gone), manager._generation)
                 self.assertEqual(manager.read_jsonl(str(kept), json.loads), [{'id': 2}])
 
+    def test_cursor_tail_titles_release_expired_and_deleted_records_below_capacity(self):
+        import time
+        from agents import base, cursor
+        with tempfile.TemporaryDirectory() as d:
+            manager = FileWatchManager()
+            pattern = os.path.join(d, '*.jsonl')
+            files = {name: Path(d, name + '.jsonl') for name in ('fresh', 'expired', 'old', 'gone')}
+            for name, path in files.items():
+                path.write_text(json.dumps({"role": "user", "message": {"content": [{"text": "synthetic-" + name}]}}) + '\n')
+            with patch.object(manager, '_start_watcher'), patch.object(cursor, 'WATCH', manager):
+                manager.files(pattern)
+                for name, path in files.items():
+                    self.assertEqual(cursor._title(str(path)), "synthetic-" + name)
+                for name, days in (('expired', base.LOOKBACK_DAYS + 1), ('old', manager._CACHE_DAYS + 1)):
+                    earlier = time.time() - days * 86400
+                    os.utime(files[name], (earlier, earlier))
+                files['gone'].unlink()
+                manager._apply(d, 'remove', files['gone'].name)
+                manager._last_rescan = time.monotonic() - manager._RESCAN_SEC - 1
+                manager.files(pattern)
+                self.assertEqual({k[0] for k in manager._jsonl}, {str(files['fresh'])})
+                self.assertEqual(cursor._title(str(files['fresh'])), "synthetic-fresh")
+
+    def test_deleted_tail_cache_is_released_on_read_and_transient_error_is_not_deletion(self):
+        import time
+        from agents import cursor
+        with tempfile.TemporaryDirectory() as d:
+            manager = FileWatchManager()
+            path = Path(d, 'fixture.jsonl')
+            path.write_text('{"role":"user","message":{"content":[{"text":"synthetic"}]}}\n')
+            with patch.object(cursor, 'WATCH', manager):
+                self.assertEqual(cursor._title(str(path)), 'synthetic')
+                with patch('agents.watch.os.stat', side_effect=PermissionError('synthetic')):
+                    manager._prune_locked(time.time())
+                self.assertEqual({k[0] for k in manager._jsonl}, {str(path)})
+                path.unlink()
+                self.assertEqual(cursor._title(str(path)), '')
+                self.assertFalse(manager._jsonl)
+
     def test_usage_reader_expires_only_files_outside_lookback(self):
         import time
         from agents import base

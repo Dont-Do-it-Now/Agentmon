@@ -16,7 +16,7 @@ import subprocess
 import time
 from dataclasses import dataclass
 
-from .base import HOME, AgentSession, Limit, Window, process_name_exists, recent_files
+from .base import HOME, LOOKBACK_DAYS, AgentSession, Limit, Window, process_name_exists, recent_files
 from .watch import WATCH
 
 KEY = "cursor"
@@ -72,7 +72,7 @@ def _title(path: str) -> str:
                     return text.splitlines()[0][:48]
         return ""
     try:
-        return WATCH.read_tail_cached(path, read) or ""
+        return WATCH.read_tail_cached(path, read, retention_days=LOOKBACK_DAYS) or ""
     except (ValueError, TypeError, AttributeError):
         return ""
 
