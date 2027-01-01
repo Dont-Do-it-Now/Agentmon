@@ -214,7 +214,7 @@ def recent_files(pattern: str) -> list[str]:
 
 def incremental_jsonl(path: str, parser, key: str = "") -> list:
     """변경된 JSONL의 새 줄만 파싱하고, 파일별 결과를 캐시한다."""
-    return WATCH.read_jsonl(path, parser, key)
+    return WATCH.read_jsonl(path, parser, key, retention_days=LOOKBACK_DAYS)
 
 
 def parse_cached(path: str, parser) -> list:

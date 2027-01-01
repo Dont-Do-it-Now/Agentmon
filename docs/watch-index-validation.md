@@ -22,3 +22,34 @@ A separate tracemalloc run retained 496,587 vs 27,715 bytes, peak
 Timing depends on concurrent machine load (one preliminary 50-pair run
 had a worse P99), so these are fixture measurements, not real OS CPU results
 or a universal speedup. Real Windows watcher and D200 hardware not tested.
+
+## Parsed-content retention
+
+A reduced-cap fixture (three indexed JSONL files, capacity two) demonstrated
+that maintenance does not enforce the nominal 4,096 active-content cache
+threshold. A strict stable-admission cap and an LRU variant were evaluated
+but rejected: 160 files x 50 synthetic records with actual Codex and Claude
+parsers, capacity 128, 40 alternating ordered scans had P50/P95/P99
+0.982/1.438/1.608 ms unbounded, 9.202/12.648/17.568 ms stable admission,
+42.385/54.739/64.981 ms LRU. Reparsed lines were 0/64,000/320,000, respectively.
+Stable admission cut traced current memory 3,373,334 to 2,960,566 bytes
+but the slowdown was not acceptable. No hard active-working-set cap is claimed.
+
+Instead, usage readers declare their existing eight-day modification-time
+lookback. Maintenance removes their parsed results only once the indexed file
+ages outside that window, or a missing indexed JSONL is confirmed deleted.
+The file index remains intact and a file that becomes recent again is reparsed.
+Unrelated tail readers retain their existing behavior.
+
+Validation: new deleted-file and expired-usage regressions failed before,
+all 15 unittest cases pass after. Linux Python 3.12.16, synthetic temporary
+files only; actual Codex/Claude parsers, 160 files x 50 records, warm cache,
+128 aged to nine days, normal rescan, then 100 alternating ordered scans.
+Identical active output and zero reparses for both versions. Retained entries
+160 to 32; separate tracemalloc run current 3,296,942 to 1,006,606 bytes
+(69.5% lower), peak 3,377,595 to 3,387,299 bytes. P50/P95/P99
+0.399/0.581/0.785 to 0.382/0.662/0.803 ms; no general speedup claimed.
+One traced rescan increased 6.135 to 15.736 ms; additional work occurs at
+five-minute maintenance, not on each read. Native Windows watcher, D200,
+actual application idle CPU/RSS and a workload exceeding the active cache
+threshold remain unverified.

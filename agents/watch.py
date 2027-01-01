@@ -28,6 +28,7 @@ class _Jsonl:
     identity: tuple[int, int] | None = None
     generation: int = 0
     mtime_ns: int = 0
+    retention_days: int | None = None
     offset: int = 0
     pending: bytes = b""
     records: list = None
@@ -133,6 +134,23 @@ class FileWatchManager:
             old = sorted(self._files.values(), key=lambda item: item.mtime_ns)
             for item in old[:len(self._files) - self._MAX_FILES]:
                 self._files.pop(item.path, None)
+        # Usage readers only scan logs modified within their declared window.
+        # Retire expired parsed results without evicting any active working set.
+        missing: set[str] = set()
+        for path in self._generation.keys() - self._files.keys():
+            try:
+                os.stat(path)
+            except FileNotFoundError:
+                missing.add(path)
+            except OSError:
+                pass  # a transient access error is not proof of deletion
+        for key, state in list(self._jsonl.items()):
+            item = self._files.get(key[0])
+            if key[0] in missing or (
+                item is not None and state.retention_days is not None
+                and item.mtime_ns < int((now - state.retention_days * 86400) * 1_000_000_000)
+            ):
+                self._jsonl.pop(key, None)
         if len(self._jsonl) > self._MAX_CONTENT_CACHE:
             keep = set(self._files)
             for key in list(self._jsonl):
@@ -217,11 +235,15 @@ class FileWatchManager:
                         out.append(path)
             return sorted(out)
 
-    def read_jsonl(self, path: str, parser: Callable[[str], object], key: str = "") -> list:
+    def read_jsonl(self, path: str, parser: Callable[[str], object], key: str = "",
+                   retention_days: int | None = None) -> list:
         path = os.path.abspath(path)
         cache_key = (path, key or getattr(parser, "__qualname__", repr(parser)))
         with self._lock:
-            state = self._jsonl.setdefault(cache_key, _Jsonl())
+            state = self._jsonl.get(cache_key)
+            if state is None:
+                state = self._jsonl[cache_key] = _Jsonl()
+            state.retention_days = retention_days
             generation = self._generation.setdefault(path, 0)
         try:
             st = os.stat(path)
