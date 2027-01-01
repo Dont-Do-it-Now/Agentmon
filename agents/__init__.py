@@ -22,8 +22,12 @@ RECENT_SEC = 3600     # 확인한 완료 세션을 목록에 남겨두는 시간
 
 
 def merge_sessions(found: list[AgentSession], acks: dict[str, float] | None = None,
-                   baseline: float = 0.0, limit: int = 50) -> list[AgentSession]:
-    """에이전트별 수집 결과를 화면용 세션 목록으로 합친다."""
+                   baseline: float = 0.0, limit: int = 50, *,
+                   limit_per_agent: bool = False) -> list[AgentSession]:
+    """에이전트별 수집 결과를 화면용 세션 목록으로 합친다.
+
+    필터 화면에서는 에이전트마다 같은 표시 한도를 확보한다.
+    """
     acks = acks or {}
     now = time.time()
     # herdr 안의 세션은 herdr 의 읽음 표시를 따른다 (unread = herdr 화면의 done, read = idle)
@@ -79,7 +83,16 @@ def merge_sessions(found: list[AgentSession], acks: dict[str, float] | None = No
     shown = {s.agent for s in out}
     out += [s for a, s in latest.items() if a not in shown and not s.seen]
     out.sort(key=lambda s: (not s.is_running, not s.needs_attention, not s.is_waiting, -s.mtime))
-    return out[:limit]
+    if not limit_per_agent:
+        return out[:limit]
+    # 전역 순서를 보존하되 한 에이전트가 다른 에이전트의 슬롯을 모두 차지하지 않게 한다.
+    counts: dict[str, int] = {}
+    bounded = []
+    for s in out:
+        if counts.get(s.agent, 0) < limit:
+            bounded.append(s)
+            counts[s.agent] = counts.get(s.agent, 0) + 1
+    return bounded
 
 
 def list_sessions(acks: dict[str, float] | None = None, baseline: float = 0.0,

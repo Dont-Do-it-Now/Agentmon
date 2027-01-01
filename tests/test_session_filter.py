@@ -1,0 +1,112 @@
+"""Exercise real deck input and page rendering with synthetic sessions, no HID."""
+import threading
+import unittest
+from unittest.mock import MagicMock, patch
+
+import dashboard
+from agents import AgentSession, MODULES, merge_sessions
+from d200 import InputEvent
+
+
+class SessionFilterTests(unittest.TestCase):
+    def setUp(self):
+        self.deck = MagicMock()
+        self.deck.disconnected = threading.Event()
+        self.deck.busy.return_value = False
+        self.deck.screen_timed_out.return_value = False
+        self.buttons = {}
+
+        def send(buttons, *, partial, small_png, on_ack):
+            self.buttons.update(buttons)
+            on_ack()
+            return True
+
+        self.deck.set_buttons.side_effect = send
+        with (patch.object(dashboard, 'D200', return_value=self.deck),
+              patch.object(dashboard, '_load_state', return_value=({}, 0.0)),
+              patch.object(dashboard, '_save_state')):
+            self.dash = dashboard.Dashboard()
+        self.addCleanup(self.dash.pool.shutdown)
+        self.addCleanup(self.dash.session_pool.shutdown)
+        self.addCleanup(self.dash.focus_pool.shutdown)
+        self.dash.loaded = True
+        self.dash.sessions = [AgentSession(MODULES[0].KEY, str(i), 'project', i, state='running')
+                              for i in range(11)] + [AgentSession(MODULES[1].KEY, 'one', 'project', 0, state='running')]
+
+    def next(self, length=0.1):
+        with patch.object(dashboard.time, 'monotonic', side_effect=[10.0, 10.0 + length]):
+            self.dash.on_event(InputEvent(dashboard.NEXT_BUTTON, 'button', 'press', 1))
+            self.dash.on_event(InputEvent(dashboard.NEXT_BUTTON, 'button', 'release', 0))
+
+    def draw(self):
+        with (patch.object(dashboard, 'render_usage_panel_wide', return_value=b'panel'),
+              patch.object(self.dash.aquarium, 'buttons', return_value={i: dashboard.Button(title='Fish') for i in range(10)})):
+            self.dash._render_session_page()
+
+    def test_long_press_cycles_filter_and_short_press_pages_only_filtered_sessions(self):
+        self.next()
+        self.assertEqual(self.dash.page, 1)
+        self.next(0.9)
+        self.assertEqual(self.dash.page, 0)
+        self.draw()
+        self.assertEqual(self.buttons[9].sub, f'{MODULES[0].SHORT} 1/2')
+        self.assertEqual({s.agent for s in self.dash._visible_sessions}, {MODULES[0].KEY})
+        self.next()
+        self.draw()
+        self.assertEqual(self.buttons[9].sub, f'{MODULES[0].SHORT} 2/2')
+        self.assertEqual(len(self.dash._visible_sessions), 2)
+        self.next(0.9)
+        self.draw()
+        self.assertEqual(self.buttons[9].sub, f'{MODULES[1].SHORT} 1/1')
+        self.assertEqual([s.agent for s in self.dash._visible_sessions], [MODULES[1].KEY])
+        self.assertEqual(len(self.dash.sessions), 12)
+
+    def test_empty_filtered_view_stays_named_and_can_return_to_all(self):
+        self.dash.sessions = []
+        self.dash.idle = True
+        self.next(0.9)
+        self.draw()
+        self.assertEqual(self.buttons[0].title, 'No sessions')
+        self.assertEqual(self.buttons[9].sub, f'{MODULES[0].SHORT} 1/1')
+        self.assertEqual(self.dash._visible_sessions, [])
+        for _ in MODULES:
+            self.next(0.9)
+        self.assertIsNone(self.dash.session_filter)
+        self.assertEqual(self.dash.page, 0)
+
+    def test_hidden_provider_activity_does_not_reset_filtered_page(self):
+        self.next(0.9)
+        self.next()
+        self.assertEqual(self.dash.page, 1)
+        self.dash._states = {s.key: (s.state, s.agent, s.project, s.seen) for s in self.dash.sessions}
+        self.dash._apply_sessions(self.dash.sessions + [AgentSession(MODULES[1].KEY, 'new', 'project', 1, state='running')], True)
+        self.assertEqual(self.dash.page, 1)
+
+    def test_provider_filter_can_show_sessions_beyond_global_cap(self):
+        now = 2_000_000_000
+        first = [AgentSession(MODULES[0].KEY, str(i), 'project', now - i, state='running') for i in range(65)]
+        second = AgentSession(MODULES[1].KEY, 'older', 'project', now - 100, state='running')
+        with patch('agents._herdr.statuses', return_value=None), patch('agents.time.time', return_value=now):
+            self.assertEqual(len(merge_sessions(first + [second])), 50)
+            # Trigger the actual collection/merge stage with fixture-only data.
+            self.dash._session_due = {m.KEY: float('inf') for m in MODULES}
+            self.dash._module_sessions = {MODULES[0].KEY: first, MODULES[1].KEY: [second]}
+            self.dash._merge_dirty = True
+            self.dash.fetch_sessions()
+            self.dash._merge_future[0].result(timeout=2)
+            self.dash.fetch_sessions()
+        self.assertEqual(self.dash.total_session_pages, 6)
+        self.next(0.9)
+        self.assertEqual(self.dash.total_session_pages, 6)
+        self.next(0.9)
+        self.draw()
+        self.assertEqual(self.dash._visible_sessions, [second])
+
+    def test_activity_beyond_all_view_cap_does_not_reset_visible_page(self):
+        self.dash.sessions = [AgentSession(MODULES[0].KEY, str(i), 'project', i, state='running')
+                              for i in range(50)]
+        self.dash._states = {s.key: (s.state, s.agent, s.project, s.seen) for s in self.dash.sessions}
+        self.next()
+        self.assertEqual(self.dash.page, 1)
+        self.dash._apply_sessions(self.dash.sessions + [AgentSession(MODULES[1].KEY, 'hidden', 'project', -1, state='running')], True)
+        self.assertEqual(self.dash.page, 1)

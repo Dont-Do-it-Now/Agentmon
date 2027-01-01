@@ -2,7 +2,7 @@
 
 버튼 배치 (넓은 패널은 항상 에이전트별 한도):
   0~8  : 세션 타일 (페이지당 9개)
-  9    : → 다음 세션 페이지 (마지막 페이지에서 누르면 1페이지)
+  9    : → 다음 세션 페이지 (길게 누르면 에이전트 필터 순환)
   10~11: 고정 에이전트 2개의 한도 타일 (누르면 남은/사용 전환 + 한도 갱신)
   12   : AGY / Cursor 한도 타일 순환
 
@@ -44,6 +44,8 @@ USAGE_SEC = 60    # 한도 갱신 주기
 MANUAL_USAGE_SEC = 10  # 연속 조작으로 조회가 반복되지 않게 하는 최소 간격
 BRIGHTNESS = 80
 SESSIONS_PER_PAGE = 9
+MAX_VISIBLE_SESSIONS = 50
+FILTER_HOLD_SEC = 0.7
 NEXT_BUTTON = 9
 LIMIT_BUTTONS = (10, 11, 12)
 DYNAMIC_LIMIT_BUTTON = 12
@@ -259,6 +261,8 @@ class Dashboard:
 
         self.sessions: list[AgentSession] = []
         self.page = 0
+        self.session_filter: str | None = None  # None=전체, 나머지는 에이전트 key
+        self._next_pressed_at: float | None = None
         self.usages: dict = {}        # 에이전트 key → 한도 객체 (없으면 None)
         self.usage_stamp = 0          # 한도 데이터가 바뀔 때마다 증가
         self.models: dict[str, str] = {}
@@ -297,9 +301,15 @@ class Dashboard:
         self._perf_last = time.monotonic()
         self._runtime_last = time.monotonic()
 
+    def _session_view(self) -> list[AgentSession]:
+        """호출자가 state_lock을 보유한다. 표시만 거르며 수집/확인 기록은 유지한다."""
+        if self.session_filter is None:
+            return self.sessions[:MAX_VISIBLE_SESSIONS]
+        return [s for s in self.sessions if s.agent == self.session_filter][:MAX_VISIBLE_SESSIONS]
+
     @property
     def total_session_pages(self) -> int:
-        n = len(self.sessions)
+        n = len(self._session_view())
         return max(1, (n + SESSIONS_PER_PAGE - 1) // SESSIONS_PER_PAGE)
 
     def on_event(self, ev: InputEvent) -> None:
@@ -312,6 +322,10 @@ class Dashboard:
                         self._pressed_sessions[ev.index] = self._visible_sessions[ev.index]
                     else:
                         self._pressed_sessions.pop(ev.index, None)
+            elif ev.index == NEXT_BUTTON:
+                with self.state_lock:
+                    if self._next_pressed_at is None:
+                        self._next_pressed_at = time.monotonic()
             return
         if ev.action != "release":
             return
@@ -333,7 +347,14 @@ class Dashboard:
             self.request_render()
         elif ev.index == NEXT_BUTTON:
             with self.state_lock:
-                self.page = (self.page + 1) % self.total_session_pages
+                pressed = self._next_pressed_at
+                self._next_pressed_at = None
+                if pressed is not None and time.monotonic() - pressed >= FILTER_HOLD_SEC:
+                    filters = [None] + [m.KEY for m in MODULES]
+                    self.session_filter = filters[(filters.index(self.session_filter) + 1) % len(filters)]
+                    self.page = 0
+                else:
+                    self.page = (self.page + 1) % self.total_session_pages
             self.request_render()
         elif ev.index in LIMIT_BUTTONS:
             if ev.index == DYNAMIC_LIMIT_BUTTON:
@@ -399,7 +420,8 @@ class Dashboard:
                 with self.state_lock:
                     acks = dict(self.acks)
                 future = self.session_pool.submit(
-                    merge_sessions, found, acks, self.baseline, 50)
+                    merge_sessions, found, acks, self.baseline, MAX_VISIBLE_SESSIONS,
+                    limit_per_agent=True)
                 self._merge_future = future, all(self._session_due.values())
                 self._merge_dirty = False
         except Exception as e:
@@ -414,12 +436,14 @@ class Dashboard:
             self.sessions = sessions
             self.loaded = loaded
             states = {s.key: (s.state, s.agent, s.project, s.seen) for s in self.sessions}
-            changed = [v for k, v in states.items() if self._states.get(k, (None,))[0] != v[0]]
-            if any(v[0] == "running" or (v[0] == "needs_input" and not v[3]) for v in changed):
+            changed = [(k, v) for k, v in states.items() if self._states.get(k, (None,))[0] != v[0]]
+            shown_keys = {s.key for s in self._session_view()}
+            if any(k in shown_keys and (v[0] == "running" or (v[0] == "needs_input" and not v[3]))
+                   for k, v in changed):
                 self.page = 0
             self.page = min(self.page, self.total_session_pages - 1)
             self._states = states
-        for state, agent, project, _ in changed:
+        for _, (state, agent, project, _) in changed:
             print(f"{datetime.now():%H:%M:%S} {agent} {project}: {state}", flush=True)
         if redraw:
             self.request_render()
@@ -574,9 +598,11 @@ class Dashboard:
 
         with self.state_lock:
             page = self.page
-            pages = self.total_session_pages
+            selected = self.session_filter
+            sessions = self._session_view()
+            pages = max(1, (len(sessions) + SESSIONS_PER_PAGE - 1) // SESSIONS_PER_PAGE)
             offset = page * SESSIONS_PER_PAGE
-            visible = self.sessions[offset: offset + SESSIONS_PER_PAGE]
+            visible = sessions[offset: offset + SESSIONS_PER_PAGE]
 
         now = time.monotonic()
         if now - self._stats_at >= 1:
@@ -598,7 +624,7 @@ class Dashboard:
             self._quota_buttons = self._limit_buttons(modules, show_used)
             self._quota_sig = quota_sig
 
-        aqua = self.idle and not visible
+        aqua = self.idle and not visible and selected is None
         if aqua:
             body = self.aquarium.buttons(cpu, memory)
         else:
@@ -608,11 +634,13 @@ class Dashboard:
                     body[i] = _session_button(visible[i], self.blink_on)
                 elif not visible and not self.loaded:
                     body[i] = self.loading.button(i)
+                elif not visible and selected is not None and i == 0:
+                    body[i] = Button(title="No sessions", sub=AGENTS[selected].SHORT, bg="#0c0d14")
                 else:
                     body[i] = Button(bg="#0c0d14")
             body[NEXT_BUTTON] = Button(
                 title="→", stats=[("CPU", f"{cpu:.0f}%"), ("MEM", f"{memory:.0f}%")],
-                sub=f"{page + 1}/{pages}",
+                sub=(f"{AGENTS[selected].SHORT} " if selected is not None else "") + f"{page + 1}/{pages}",
                 bg="#1a1b26" if pages > 1 else "#0c0d14",
                 fg="#ffffff" if pages > 1 else "#a9b1d6",
             )
@@ -732,6 +760,7 @@ class Dashboard:
                         with self.state_lock:
                             self._visible_sessions = []
                             self._pressed_sessions.clear()
+                            self._next_pressed_at = None
                         self.deck.set_brightness(BRIGHTNESS)
                         self.deck.set_small_window(mode=SMALL_BACKGROUND)
                         self._sent_buttons.clear()
@@ -747,7 +776,7 @@ class Dashboard:
                     reconnect_delay = min(30.0, reconnect_delay * 2)
             self.fetch_sessions()
             loading_changed = not self.sessions and not self.loaded
-            idle = not self.sessions and self.loaded
+            idle = not self.sessions and self.loaded and self.session_filter is None
             if idle != self.idle:
                 _log_event("어항 시작" if idle else f"어항 종료 (세션 {len(self.sessions)}개)")
             self.idle = idle

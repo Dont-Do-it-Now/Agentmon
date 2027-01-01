@@ -65,9 +65,11 @@ To restart: end the python process whose command line contains `dashboard.py`, t
 | Button               | Action                                                                                  |
 | -------------------- | --------------------------------------------------------------------------------------- |
 | Session tiles (0-8)  | Mark as seen and open that session (switches Herdr tab when Herdr is running)           |
-| Next (9)             | Next session page; from the last page back to page 1                                    |
+| Next (9)             | Tap for next page; hold 0.7 seconds and release to cycle the session agent filter        |
 | Bottom tiles (10-11) | Fixed agent limits (5H and weekly bars). Press to switch remaining / used % and refresh |
 | Bottom tile (12)     | Shows the most recently active optional agent. Press to cycle through the others       |
+
+Hold Next to cycle All → Claude → Codex → Antigravity → Cursor → All (registry order). The page tile names the selected agent, even when no sessions match. The default All view and each filtered view show at most 50 sessions; quota tiles, collection, and acknowledgement history stay independent of the filter. All is restored on restart.
 
 ## Adding an agent
 
