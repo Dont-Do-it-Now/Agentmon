@@ -150,10 +150,10 @@ class FileWatchManager:
 
     def _scan_root(self, root: str, patterns: set[str] | None = None) -> None:
         METRICS.add("file_scans")
-        if not os.path.isdir(root):
+        if not patterns or not os.path.isdir(root):
             return
         seen: set[str] = set()
-        paths = (path for pattern in (patterns or set())
+        paths = (path for pattern in patterns
                  for path in glob.iglob(pattern, recursive=True))
         for raw_path in paths:
             path = os.path.abspath(raw_path)
@@ -165,7 +165,11 @@ class FileWatchManager:
                 continue
             seen.add(path)
             self._files[path] = _File(path, st.st_size, st.st_mtime_ns)
-        for path in [p for p in self._files if p.startswith(root + os.sep) and p not in seen]:
+        # Different registrations can share a parent directory. This scan
+        # only knows the files matching its own complete set of patterns;
+        # unrelated nested indexes must survive until their own scan.
+        for path in [p for p in self._files if p not in seen
+                     and any(self._matches(p, pattern) for pattern in patterns)]:
             self._files.pop(path, None)
 
     def _rescan_if_due(self) -> None:

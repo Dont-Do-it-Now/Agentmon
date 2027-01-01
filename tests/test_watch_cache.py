@@ -23,6 +23,42 @@ class WatchCacheTests(unittest.TestCase):
                 manager._apply(d, 'add', newer.name)
                 self.assertEqual(manager.files(pattern), sorted([str(direct), str(nested), str(newer)]))
 
+    def test_parent_scan_keeps_independently_registered_nested_sessions(self):
+        with tempfile.TemporaryDirectory() as d:
+            manager = FileWatchManager()
+            parent = os.path.join(d, '*.jsonl')
+            child = os.path.join(d, 'nested', '*.jsonl')
+            nested = Path(d, 'nested', 'session.jsonl')
+            nested.parent.mkdir()
+            nested.touch()
+            direct = Path(d, 'direct.jsonl')
+            direct.touch()
+            with patch.object(manager, '_start_watcher'):
+                manager.register(child)
+                self.assertEqual(manager.files(child), [str(nested)])
+                manager.register(parent)
+                self.assertEqual(manager.files(parent), [str(direct)])
+                self.assertEqual(manager.files(child), [str(nested)])
+                # The scheduled parent scan must not prune a different watch pattern.
+                direct.unlink()
+                manager._scan_root(d, {parent})
+                self.assertEqual(manager.files(parent), [])
+                self.assertEqual(manager.files(child), [str(nested)])
+                nested.unlink()
+                manager._scan_root(str(nested.parent), {child})
+                self.assertEqual(manager.files(child), [])
+
+    def test_scan_with_no_patterns_does_not_erase_registered_sessions(self):
+        with tempfile.TemporaryDirectory() as d:
+            manager = FileWatchManager()
+            pattern = os.path.join(d, '*.jsonl')
+            item = Path(d, 'session.jsonl')
+            item.touch()
+            with patch.object(manager, '_start_watcher'):
+                manager.register(pattern)
+                manager._scan_root(d, set())
+                self.assertEqual(manager.files(pattern), [str(item)])
+
     def test_plain_star_never_indexes_nested_files_from_native_events(self):
         with tempfile.TemporaryDirectory() as d:
             manager = FileWatchManager()
