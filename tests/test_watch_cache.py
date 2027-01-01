@@ -377,6 +377,40 @@ class WatchCacheTests(unittest.TestCase):
                 self.assertEqual(cursor._title(str(path)), '')
                 self.assertFalse(manager._jsonl)
 
+    def test_cutoff_filters_outdated_files_before_pattern_matching(self):
+        from agents.watch import _File
+        manager = FileWatchManager()
+        root = os.path.abspath("synthetic")
+        pattern = os.path.join(root, "**", "*.[j]sonl")
+        names = ("expired.jsonl", "boundary.jsonl", "fresh.jsonl", "fresh.txt")
+        times = (999_999_999, 1_000_000_000, 1_000_000_001, 1_000_000_001)
+        for name, stamp in zip(names, times):
+            path = os.path.join(root, name)
+            manager._files[path] = _File(path, 1, stamp)
+        with patch.object(manager, 'register'), patch.object(manager, '_rescan_if_due'), \
+             patch.object(manager, '_matches', wraps=manager._matches) as match:
+            result = manager.files(pattern, cutoff=1.0)
+            self.assertEqual(result, sorted(os.path.join(root, n) for n in names[1:3]))
+            self.assertEqual([call.args[0] for call in match.call_args_list],
+                             [os.path.join(root, n) for n in names[1:]])
+            match.reset_mock()
+            self.assertEqual(manager.files(pattern),
+                             sorted(os.path.join(root, n) for n in names[:3]))
+            self.assertEqual(match.call_count, 4)
+
+    def test_common_pattern_compiled_once_per_index_query(self):
+        from agents.watch import _File
+        manager = FileWatchManager()
+        root = os.path.abspath("synthetic")
+        pattern = os.path.join(root, "**", "*.jsonl")
+        for i in range(10):
+            path = os.path.join(root, str(i), "fixture.jsonl")
+            manager._files[path] = _File(path, 1, 1_000_000_000)
+        with patch.object(manager, 'register'), patch.object(manager, '_rescan_if_due'), \
+             patch.object(manager, '_pattern_regex', wraps=manager._pattern_regex) as compile_pattern:
+            self.assertEqual(manager.files(pattern, cutoff=1.0), sorted(manager._files))
+            self.assertEqual(compile_pattern.call_count, 1)
+
     def test_usage_reader_expires_only_files_outside_lookback(self):
         import time
         from agents import base

@@ -53,3 +53,34 @@ One traced rescan increased 6.135 to 15.736 ms; additional work occurs at
 five-minute maintenance, not on each read. Native Windows watcher, D200,
 actual application idle CPU/RSS and a workload exceeding the active cache
 threshold remain unverified.
+
+## Repeated index queries
+
+Recent usage queries now reject expired entries before pattern matching.
+For common glob patterns, the compiled regex is resolved once per query,
+rather than retrieving it from the cache for every file. The existing
+separator/case normalization and bracket-class fallback are unchanged.
+
+Reproduce against the previous revision (run from the repository root):
+
+```sh
+git show e4e4e40791fe8c22508b8d82833aa4f2690f44bb:agents/watch.py > /tmp/watch-before.py
+python docs/bench_watch_query.py /tmp/watch-before.py
+```
+
+Linux Python 3.12.16, 10,000 synthetic index entries, half matching the
+recursive glob; 12 warmups and 100 paired randomized-order samples per
+scenario. Registration/rescan are stubbed and actual query paths are
+executed; every returned list matches the baseline. Latency in milliseconds
+(P50/P95/P99, nearest rank for tails):
+
+| Fixture | Before | After |
+| --- | --- | --- |
+| 10% recent, cutoff | 6.974 / 9.254 / 11.594 | 1.004 / 2.037 / 3.672 |
+| 100% recent, cutoff | 7.538 / 9.636 / 26.355 | 5.765 / 6.721 / 10.019 |
+| No cutoff | 7.122 / 9.085 / 11.637 | 4.786 / 6.470 / 8.083 |
+
+The 90%-expired fixture has 90% fewer candidate regex matches;
+the explicit common-pattern check verifies one regex lookup per query.
+Timing depends on shared machine load, and the result is not a measurement
+of application idle CPU, real Windows watcher, hardware, or real session data.

@@ -293,12 +293,21 @@ class FileWatchManager:
         self._rescan_if_due()
         pattern = os.path.abspath(pattern)
         with self._lock:
-            out = []
-            for path, item in self._files.items():
-                if self._matches(path, pattern):
-                    if cutoff is None or item.mtime_ns / 1_000_000_000 >= cutoff:
-                        out.append(path)
-            return sorted(out)
+            compiled = self._pattern_regex(pattern)
+            if compiled is None:
+                matches = lambda path: self._matches(path, pattern)
+            else:
+                # Resolve the cached regex once per query rather than for
+                # every candidate path; same separator/case normalization.
+                matches = lambda path: compiled.fullmatch(path.replace("\\", "/").lower()) is not None
+            if cutoff is None:
+                return sorted(path for path in self._files if matches(path))
+            # Usage queries only consider recent logs. Avoid matching
+            # expired index entries against the recursive glob.
+            return sorted(
+                path for path, item in self._files.items()
+                if item.mtime_ns / 1_000_000_000 >= cutoff and matches(path)
+            )
 
     def read_jsonl(self, path: str, parser: Callable[[str], object], key: str = "",
                    retention_days: int | None = None) -> list:
