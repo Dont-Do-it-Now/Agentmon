@@ -439,16 +439,37 @@ class Dashboard:
             # 병합 도중 덱에서 확인한 완료 세션이 다시 나타나지 않게 한다.
             sessions = [s for s in sessions if not (
                 s.is_waiting and s.mtime <= self.acks.get(s.key, 0.0))]
-            redraw = sessions != self.sessions or loaded != self.loaded
+            sessions_changed = sessions != self.sessions
+            redraw = sessions_changed or loaded != self.loaded
+            # Keep the visible page's identities before replacing the list.
+            # A passive removal can shift every later item by a full page.
+            prior_keys = set()
+            if self.page and sessions_changed:
+                offset = self.page * SESSIONS_PER_PAGE
+                prior_keys = {s.key for s in self._session_view()[offset:offset + SESSIONS_PER_PAGE]}
             self.sessions = sessions
             self.loaded = loaded
             states = {s.key: (s.state, s.agent, s.project, s.seen) for s in self.sessions}
             changed = [(k, v) for k, v in states.items() if self._states.get(k, (None,))[0] != v[0]]
-            shown_keys = {s.key for s in self._session_view()}
+            view = self._session_view()
+            shown_keys = {s.key for s in view}
             if any(k in shown_keys and (v[0] == "running" or (v[0] == "needs_input" and not v[3]))
                    for k, v in changed):
                 self.page = 0
-            self.page = min(self.page, self.total_session_pages - 1)
+            elif prior_keys:
+                # Stay on the page containing most previously visible items.
+                # A one-item shift should not jump back just because its first
+                # item crossed a page boundary; prefer the current page on ties.
+                overlap: dict[int, int] = {}
+                for index, item in enumerate(view):
+                    if item.key in prior_keys:
+                        page = index // SESSIONS_PER_PAGE
+                        overlap[page] = overlap.get(page, 0) + 1
+                if overlap:
+                    self.page = max(overlap, key=lambda page: (
+                        overlap[page], -abs(page - self.page)))
+            pages = max(1, (len(view) + SESSIONS_PER_PAGE - 1) // SESSIONS_PER_PAGE)
+            self.page = min(self.page, pages - 1)
             self._states = states
         for _, (state, agent, project, _) in changed:
             print(f"{datetime.now():%H:%M:%S} {agent} {project}: {state}", flush=True)

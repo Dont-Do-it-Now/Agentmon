@@ -147,6 +147,45 @@ class SessionFilterTests(unittest.TestCase):
         self.draw()
         self.assertEqual(self.dash._visible_sessions, [second])
 
+    def test_passive_removals_keep_the_previous_page_sessions_visible(self):
+        for provider in (None, MODULES[0].KEY):
+            with self.subTest(provider=provider):
+                original = [AgentSession(MODULES[0].KEY, str(i), 'project', i, state='running')
+                            for i in range(45)]
+                if provider:
+                    original += [AgentSession(MODULES[1].KEY, 'other', 'project', 1, state='running')]
+                self.dash.session_filter = provider
+                self.dash.sessions = original
+                self.dash._states = {s.key: (s.state, s.agent, s.project, s.seen) for s in original}
+                self.dash.page = 2
+                self.draw()
+                viewed = [s.key for s in self.dash._visible_sessions]
+                self.assertEqual(len(viewed), dashboard.SESSIONS_PER_PAGE)
+                # A preceding page disappears during a passive list refresh.
+                self.dash._apply_sessions(original[9:], True)
+                self.draw()
+                self.assertEqual(self.dash.page, 1)
+                self.assertEqual([s.key for s in self.dash._visible_sessions], viewed)
+
+    def test_small_passive_shift_preserves_majority_and_new_attention_resets_page(self):
+        original = [AgentSession(MODULES[0].KEY, str(i), 'project', i, state='running')
+                    for i in range(45)]
+        self.dash.sessions = original
+        self.dash._states = {s.key: (s.state, s.agent, s.project, s.seen) for s in original}
+        self.dash.page = 2
+        self.draw()
+        viewed = {s.key for s in self.dash._visible_sessions}
+        self.dash._apply_sessions(original[1:], True)
+        self.draw()
+        self.assertEqual(self.dash.page, 2)
+        self.assertEqual(len(viewed & {s.key for s in self.dash._visible_sessions}), 8)
+
+        needs_input = AgentSession(MODULES[0].KEY, 'new', 'project', 50, state='needs_input')
+        self.dash._apply_sessions([needs_input] + original[10:], True)
+        self.draw()
+        self.assertEqual(self.dash.page, 0)
+        self.assertEqual(self.dash._visible_sessions[0].key, needs_input.key)
+
     def test_activity_beyond_all_view_cap_does_not_reset_visible_page(self):
         self.dash.sessions = [AgentSession(MODULES[0].KEY, str(i), 'project', i, state='running')
                               for i in range(50)]

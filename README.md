@@ -69,7 +69,7 @@ To restart: end the python process whose command line contains `dashboard.py`, t
 | Bottom tiles (10-11) | Fixed agent limits (5H and weekly bars). Press to switch remaining / used % and refresh |
 | Bottom tile (12)     | Shows the most recently active optional agent. Press to cycle through the others       |
 
-Hold Next to cycle All → Claude → Codex → Antigravity → Cursor → All (registry order). The page tile names the selected agent, even when no sessions match. The default All view and each filtered view show at most 50 sessions; quota tiles, collection, and acknowledgement history stay independent of the filter. All is restored on restart.
+Hold Next to cycle All → Claude → Codex → Antigravity → Cursor → All (registry order). The page tile names the selected agent, even when no sessions match. The default All view and each filtered view show at most 50 sessions; quota tiles, collection, and acknowledgement history stay independent of the filter. On passive list refreshes, later pages stay near the same visible sessions even when earlier entries disappear; newly active or attention-required visible sessions still return to the first page. All is restored on restart.
 
 ## Adding an agent
 
