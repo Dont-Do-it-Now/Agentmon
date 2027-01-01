@@ -320,6 +320,26 @@ class WatchCacheTests(unittest.TestCase):
                 manager._prune_locked(time.time())
             self.assertNotIn(str(path), manager._generation)
 
+    def test_tail_read_stays_within_observed_budget_during_append(self):
+        with tempfile.TemporaryDirectory() as d:
+            manager = FileWatchManager()
+            path = Path(d, "fixture.jsonl")
+            path.write_text("old title\n", encoding="utf-8")
+            original_open = open
+            lengths = []
+            def append_before_read(name, mode):
+                with original_open(name, "ab") as stream:
+                    stream.write(b"x" * (1024 * 1024) + b"\nnew title\n")
+                return original_open(name, mode)
+            def parse(lines):
+                lengths.append(sum(map(len, lines)))
+                return lines[-1]
+            with patch("builtins.open", side_effect=append_before_read):
+                self.assertEqual(manager.read_tail_cached(str(path), parse, size=16), "old title")
+            self.assertLessEqual(lengths[0], 16)
+            self.assertEqual(manager.read_tail_cached(str(path), parse, size=16), "new title")
+            self.assertLessEqual(lengths[1], 16)
+
     def test_tail_replacement_during_parse_invalidates_next_read(self):
         with tempfile.TemporaryDirectory() as d:
             manager = FileWatchManager()

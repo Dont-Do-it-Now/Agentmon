@@ -382,8 +382,12 @@ class FileWatchManager:
                     return state.records[0] if state.records else None
                 with open(path, "rb") as fp:
                     METRICS.add("file_reads")
-                    fp.seek(max(0, st.st_size - size))
-                    lines = fp.read().decode("utf-8", "ignore").splitlines()
+                    # Honor the observed tail budget even if a writer appends
+                    # a large batch after stat. A changed marker triggers the
+                    # next read rather than expanding this snapshot.
+                    length = min(max(0, size), st.st_size)
+                    fp.seek(st.st_size - length)
+                    lines = fp.read(length).decode("utf-8", "ignore").splitlines()
                 value = reader(lines)
                 state.identity = marker
                 state.generation = generation

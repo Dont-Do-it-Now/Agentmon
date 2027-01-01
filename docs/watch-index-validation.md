@@ -120,3 +120,28 @@ New regression tests failed before and all 43 unit tests pass after.
 This is an offline fixture with the same Linux font files on both builds,
 not a measurement of Windows rendering, hardware throughput, process-wide
 idle CPU or memory. No hardware or live session was accessed.
+
+## Concurrent append and bounded tail snapshots
+
+The title reader used the file size from stat to choose a tail offset, but
+then read to the current EOF. A concurrent writer could append a much larger
+batch, causing the cache to read beyond its declared window and associate
+the newer title with the older file marker. The reader now limits its read
+to the observed tail length; the next call detects changed metadata and
+refreshes the result. It still does not lock the writer.
+
+```sh
+git show bb2c48500a7c1c3033a7feed60e92a0faab2d162:agents/watch.py > /tmp/watch-before.py
+python docs/bench_tail_budget.py /tmp/watch-before.py
+```
+
+Linux Python 3.12.16, actual tail reader and disposable text fixture, 1MiB
+append after stat and before open, configured tail budget 16 bytes. Four
+warmup pairs and 100 seeded randomized-order measured pairs. First read
+previously consumed 1,048,597 bytes, and now consumes 10 bytes (the observed
+file length); the next read returns the new title in both versions. The
+first result is intentionally corrected from premature new title to the old
+snapshot's title. The two-read workload including the same synthetic append
+and mock overhead measured P50/P95/P99 1.644 / 1.995 / 2.383 ms before,
+0.358 / 0.610 / 1.548 ms after. Regression failed before; all 46 unit tests
+pass after. No actual application logs, hardware, idle memory or CPU measured.
