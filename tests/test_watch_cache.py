@@ -1,6 +1,8 @@
 import json
 import os
 import tempfile
+import threading
+from concurrent.futures import ThreadPoolExecutor, TimeoutError
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -8,6 +10,79 @@ from unittest.mock import patch
 from agents.watch import FileWatchManager
 
 class WatchCacheTests(unittest.TestCase):
+    def test_concurrent_jsonl_read_waits_for_complete_parse(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d, "fixture.jsonl")
+            path.write_text('{"id": 1}\n', encoding="utf-8")
+            manager = FileWatchManager()
+            entered, release, second_started = threading.Event(), threading.Event(), threading.Event()
+
+            def parse(raw):
+                entered.set()
+                if not release.wait(5):
+                    raise AssertionError("parser release timed out")
+                return json.loads(raw)
+
+            def second_read():
+                second_started.set()
+                return manager.read_jsonl(str(path), parse, key="fixture")
+
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                first = pool.submit(manager.read_jsonl, str(path), parse, "fixture")
+                self.assertTrue(entered.wait(5))
+                second = pool.submit(second_read)
+                try:
+                    self.assertTrue(second_started.wait(5))
+                    with self.assertRaises(TimeoutError):
+                        second.result(timeout=0.15)
+                finally:
+                    release.set()
+                self.assertEqual(first.result(timeout=5), [{"id": 1}])
+                self.assertEqual(second.result(timeout=5), [{"id": 1}])
+
+    def test_failed_jsonl_parser_does_not_publish_offset_or_partial_records(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d, "fixture.jsonl")
+            path.write_text('{"id": 1}\n{"id": 2}\n', encoding="utf-8")
+            manager = FileWatchManager()
+            def fail_second(raw):
+                value = json.loads(raw)
+                if value["id"] == 2:
+                    raise OSError("synthetic parser failure")
+                return value
+            self.assertEqual(manager.read_jsonl(str(path), fail_second, key="fixture"), [])
+            self.assertEqual(manager.read_jsonl(str(path), json.loads, key="fixture"), [{"id": 1}, {"id": 2}])
+
+    def test_concurrent_tail_reader_reuses_completed_value(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d, "fixture.jsonl")
+            path.write_text("synthetic title\n", encoding="utf-8")
+            manager = FileWatchManager()
+            entered, release, second_started = threading.Event(), threading.Event(), threading.Event()
+            calls = []
+            def reader(lines):
+                calls.append(1)
+                entered.set()
+                if not release.wait(5):
+                    raise AssertionError("tail release timed out")
+                return lines[-1]
+            def second_read():
+                second_started.set()
+                return manager.read_tail_cached(str(path), reader)
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                first = pool.submit(manager.read_tail_cached, str(path), reader)
+                self.assertTrue(entered.wait(5))
+                second = pool.submit(second_read)
+                try:
+                    self.assertTrue(second_started.wait(5))
+                    with self.assertRaises(TimeoutError):
+                        second.result(timeout=0.15)
+                finally:
+                    release.set()
+                self.assertEqual(first.result(timeout=5), "synthetic title")
+                self.assertEqual(second.result(timeout=5), "synthetic title")
+                self.assertEqual(calls, [1])
+
     def test_recursive_pattern_includes_direct_and_nested_sessions(self):
         with tempfile.TemporaryDirectory() as d:
             manager = FileWatchManager()

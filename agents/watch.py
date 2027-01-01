@@ -11,7 +11,7 @@ from functools import lru_cache
 import stat
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Callable
 from ctypes import wintypes
 
@@ -34,6 +34,7 @@ class _Jsonl:
     offset: int = 0
     pending: bytes = b""
     records: list = None
+    lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
 
     def __post_init__(self) -> None:
         if self.records is None:
@@ -308,43 +309,51 @@ class FileWatchManager:
             if state is None:
                 state = self._jsonl[cache_key] = _Jsonl()
             state.retention_days = retention_days
-            generation = self._generation.setdefault(path, 0)
-        try:
-            st = os.stat(path)
-            identity = (st.st_dev, st.st_ino)
-            replaced = (
-                state.identity != identity or state.generation != generation
-                or st.st_size < state.offset
-                or (st.st_size == state.offset and state.mtime_ns != st.st_mtime_ns)
-            )
-            offset = 0 if replaced else state.offset
-            if not replaced and st.st_size == offset:
+        with state.lock:
+            with self._lock:
+                generation = self._generation.setdefault(path, 0)
+            try:
+                st = os.stat(path)
+                identity = (st.st_dev, st.st_ino)
+                replaced = (
+                    state.identity != identity or state.generation != generation
+                    or st.st_size < state.offset
+                    or (st.st_size == state.offset and state.mtime_ns != st.st_mtime_ns)
+                )
+                offset = 0 if replaced else state.offset
+                if not replaced and st.st_size == offset:
+                    return state.records
+                with open(path, "rb") as fp:
+                    METRICS.add("file_reads")
+                    fp.seek(offset)
+                    data = fp.read(st.st_size - offset)
+                    next_offset = fp.tell()
+                data = (b"" if replaced else state.pending) + data
+                lines = data.splitlines(keepends=True)
+                pending = lines.pop() if lines and not lines[-1].endswith((b"\n", b"\r")) else b""
+                additions = []
+                for raw in lines:
+                    METRICS.add("jsonl_lines")
+                    try:
+                        value = parser(raw.decode("utf-8", "ignore"))
+                    except (ValueError, TypeError, UnicodeError):
+                        continue
+                    if value is not None:
+                        additions.extend(value if isinstance(value, list) else [value])
+                # Publish only after all records are parsed. A failed read or
+                # parser leaves the previous offset and complete records intact.
+                if replaced:
+                    state.records = additions
+                else:
+                    state.records.extend(additions)
+                state.offset = next_offset
+                state.pending = pending
+                state.identity = identity
+                state.generation = generation
+                state.mtime_ns = st.st_mtime_ns
                 return state.records
-            with open(path, "rb") as fp:
-                METRICS.add("file_reads")
-                fp.seek(offset)
-                data = fp.read(st.st_size - offset)
-                state.offset = fp.tell()
-            if replaced:
-                state.pending = b""
-                state.records.clear()
-            state.identity = identity
-            state.generation = generation
-            state.mtime_ns = st.st_mtime_ns
-            data = state.pending + data
-            lines = data.splitlines(keepends=True)
-            state.pending = lines.pop() if lines and not lines[-1].endswith((b"\n", b"\r")) else b""
-            for raw in lines:
-                METRICS.add("jsonl_lines")
-                try:
-                    value = parser(raw.decode("utf-8", "ignore"))
-                except (ValueError, TypeError, UnicodeError):
-                    continue
-                if value is not None:
-                    state.records.extend(value if isinstance(value, list) else [value])
-            return state.records
-        except OSError:
-            return state.records
+            except OSError:
+                return state.records
 
     def read_tail_cached(self, path: str, reader: Callable[[list[str]], object], size: int = 131072,
                          retention_days: int | None = None):
@@ -352,26 +361,28 @@ class FileWatchManager:
         with self._lock:
             state = self._jsonl.setdefault(key, _Jsonl())
             state.retention_days = retention_days
-        try:
-            st = os.stat(path)
-            marker = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
-            if state.identity == marker:
-                return state.records[0] if state.records else None
-            with open(path, "rb") as fp:
-                METRICS.add("file_reads")
-                fp.seek(max(0, st.st_size - size))
-                lines = fp.read().decode("utf-8", "ignore").splitlines()
-            value = reader(lines)
-            state.identity = marker
-            state.records[:] = [value]
-            return value
-        except FileNotFoundError:
-            with self._lock:
-                if self._jsonl.get(key) is state:
-                    self._jsonl.pop(key, None)
-            return None
-        except OSError:
-            return None
+        with state.lock:
+            try:
+                st = os.stat(path)
+                marker = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+                if state.identity == marker:
+                    return state.records[0] if state.records else None
+                with open(path, "rb") as fp:
+                    METRICS.add("file_reads")
+                    fp.seek(max(0, st.st_size - size))
+                    lines = fp.read().decode("utf-8", "ignore").splitlines()
+                value = reader(lines)
+                state.identity = marker
+                state.records[:] = [value]
+                return value
+            except FileNotFoundError:
+                with self._lock:
+                    if self._jsonl.get(key) is state:
+                        self._jsonl.pop(key, None)
+                return None
+            except OSError:
+                return None
+
 
 
 WATCH = FileWatchManager()
