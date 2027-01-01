@@ -8,6 +8,82 @@ from unittest.mock import patch
 from agents.watch import FileWatchManager
 
 class WatchCacheTests(unittest.TestCase):
+    def test_recursive_pattern_includes_direct_and_nested_sessions(self):
+        with tempfile.TemporaryDirectory() as d:
+            manager = FileWatchManager()
+            pattern = os.path.join(d, '**', '*.jsonl')
+            direct, nested = Path(d, 'direct.jsonl'), Path(d, 'project', 'nested.jsonl')
+            nested.parent.mkdir()
+            direct.touch()
+            nested.touch()
+            with patch.object(manager, '_start_watcher'):
+                self.assertEqual(manager.files(pattern), sorted([str(direct), str(nested)]))
+                newer = Path(d, 'new.jsonl')
+                newer.touch()
+                manager._apply(d, 'add', newer.name)
+                self.assertEqual(manager.files(pattern), sorted([str(direct), str(nested), str(newer)]))
+
+    def test_plain_star_never_indexes_nested_files_from_native_events(self):
+        with tempfile.TemporaryDirectory() as d:
+            manager = FileWatchManager()
+            pattern = os.path.join(d, '*.jsonl')
+            direct, nested = Path(d, 'direct.jsonl'), Path(d, 'project', 'nested.jsonl')
+            direct.touch()
+            nested.parent.mkdir()
+            with patch.object(manager, '_start_watcher'):
+                manager.register(pattern)
+                nested.touch()
+                manager._apply(d, 'add', os.path.join('project', 'nested.jsonl'))
+                self.assertEqual(manager.files(pattern), [str(direct)])
+
+    def test_cursor_double_recursive_segments_match_zero_or_many_directories(self):
+        with tempfile.TemporaryDirectory() as d:
+            manager = FileWatchManager()
+            pattern = os.path.join(d, '**', 'agent-transcripts', '**', '*.jsonl')
+            paths = [Path(d, 'agent-transcripts', 'a.jsonl'),
+                     Path(d, 'work', 'agent-transcripts', 'b.jsonl'),
+                     Path(d, 'work', 'agent-transcripts', 'deep', 'c.jsonl')]
+            unrelated = Path(d, 'other', 'd.jsonl')
+            with patch.object(manager, '_start_watcher'):
+                manager.register(pattern)
+                for path in [*paths, unrelated]:
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.touch()
+                    manager._apply(d, 'add', os.path.relpath(path, d))
+                self.assertEqual(manager.files(pattern), sorted(map(str, paths)))
+
+    def test_recursive_events_ignore_hidden_paths_like_initial_glob_scan(self):
+        with tempfile.TemporaryDirectory() as d:
+            manager = FileWatchManager()
+            pattern = os.path.join(d, '**', '*.jsonl')
+            hidden = Path(d, 'project', '.hidden.jsonl')
+            hidden_dir = Path(d, '.hidden', 'nested.jsonl')
+            visible = Path(d, 'project', 'visible.jsonl')
+            with patch.object(manager, '_start_watcher'):
+                manager.register(pattern)
+                for path in [hidden, hidden_dir, visible]:
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.touch()
+                    manager._apply(d, 'add', os.path.relpath(path, d))
+                self.assertEqual(manager.files(pattern), [str(visible)])
+
+    def test_index_matches_initial_glob_for_nested_and_bracket_patterns(self):
+        import glob
+        with tempfile.TemporaryDirectory() as d:
+            paths = ['a1.jsonl', 'b2.jsonl', 'nested/a1.jsonl',
+                     'nested/b2.jsonl', '.hidden/a1.jsonl', 'nested/.hidden.jsonl',
+                     'agent-transcripts/a1.jsonl', 'x/agent-transcripts/deep/b2.jsonl']
+            for relative in paths:
+                path = Path(d, relative)
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.touch()
+            for relative in ['*.jsonl', '**/*.jsonl', '**/[ab]?.jsonl',
+                             '.hidden/*.jsonl', '**/agent-transcripts/**/*.jsonl']:
+                pattern = os.path.join(d, relative)
+                manager = FileWatchManager()
+                with patch.object(manager, '_start_watcher'):
+                    self.assertEqual(manager.files(pattern), sorted(glob.glob(pattern, recursive=True)))
+
     def test_events_for_unrelated_files_do_not_fill_index(self):
         with tempfile.TemporaryDirectory() as d:
             manager = FileWatchManager()

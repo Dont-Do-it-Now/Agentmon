@@ -6,6 +6,8 @@ import ctypes
 import fnmatch
 import glob
 import os
+import re
+from functools import lru_cache
 import stat
 import threading
 import time
@@ -69,6 +71,61 @@ class FileWatchManager:
         prefix = normalized[:wildcard] if wildcard >= 0 else normalized
         root = prefix[:prefix.rfind(os.sep)] if wildcard >= 0 else os.path.dirname(prefix)
         return root.rstrip(os.sep) or os.path.abspath(os.sep)
+
+    @staticmethod
+    @lru_cache(maxsize=128)
+    def _pattern_regex(pattern: str) -> re.Pattern[str] | None:
+        """Compile common session globs into a separator-aware matcher."""
+        parts = pattern.replace("\\", "/").lower().split("/")
+        # Bracket classes use the component matcher below rather than a
+        # second implementation of fnmatch's character-class syntax.
+        if any("[" in part for part in parts) or parts[-1] == "**":
+            return None
+        expression = []
+        for index, part in enumerate(parts):
+            if part == "**":
+                expression.append(r"(?:[^./][^/]*/)*")
+            else:
+                if part and not part.startswith("."):
+                    expression.append(r"(?!\.)")
+                expression.extend("[^/]*" if char == "*" else "[^/]" if char == "?" else re.escape(char)
+                                  for char in part)
+                if index < len(parts) - 1:
+                    expression.append("/")
+        return re.compile("".join(expression))
+
+    @classmethod
+    def _matches(cls, path: str, pattern: str) -> bool:
+        """Match recursive glob components without letting '*' cross directories."""
+        normalized = path.replace("\\", "/").lower()
+        if (compiled := cls._pattern_regex(pattern)) is not None:
+            return compiled.fullmatch(normalized) is not None
+
+        # Uncommon bracket-class patterns still use fnmatch on single
+        # components, preserving standard glob behavior without '/' matches.
+        tokens = pattern.replace("\\", "/").lower().split("/")
+        parts = normalized.split("/")
+
+        def match(p: int, t: int) -> bool:
+            while t < len(tokens):
+                token = tokens[t]
+                if token == "**":
+                    while p <= len(parts):
+                        if match(p, t + 1):
+                            return True
+                        if p == len(parts) or parts[p].startswith("."):
+                            return False
+                        p += 1
+                    return False
+                if p == len(parts) or (parts[p].startswith(".") and not token.startswith(".")):
+                    return False
+                if not fnmatch.fnmatchcase(parts[p], token):
+                    return False
+                p += 1
+                t += 1
+            return p == len(parts)
+
+        return match(0, 0)
 
     def register(self, pattern: str) -> None:
         pattern = os.path.abspath(pattern).replace("/", os.sep)
@@ -174,9 +231,7 @@ class FileWatchManager:
             replaced = action in ("add", "rename_new")
             if replaced and path in self._generation:
                 self._generation[path] += 1
-            normalized = path.replace("\\", "/").lower()
-            if not any(fnmatch.fnmatch(normalized, pattern.replace("\\", "/").lower())
-                       for pattern in self._roots.get(root, ())):
+            if not any(self._matches(path, pattern) for pattern in self._roots.get(root, ())):
                 return
             try:
                 st = os.stat(path)
@@ -226,11 +281,11 @@ class FileWatchManager:
     def files(self, pattern: str, cutoff: float | None = None) -> list[str]:
         self.register(pattern)
         self._rescan_if_due()
-        normalized = os.path.abspath(pattern).replace("\\", "/").lower()
+        pattern = os.path.abspath(pattern)
         with self._lock:
             out = []
             for path, item in self._files.items():
-                if fnmatch.fnmatch(path.replace("\\", "/").lower(), normalized):
+                if self._matches(path, pattern):
                     if cutoff is None or item.mtime_ns / 1_000_000_000 >= cutoff:
                         out.append(path)
             return sorted(out)
