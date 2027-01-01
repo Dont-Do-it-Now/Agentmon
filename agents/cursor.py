@@ -64,12 +64,19 @@ def _title(path: str) -> str:
                 d = json.loads(line)
             except ValueError:
                 continue
-            if d.get("role") != "user":
+            if not isinstance(d, dict) or d.get("role") != "user":
                 continue
-            for item in d.get("message", {}).get("content", []):
+            message = d.get("message")
+            content = message.get("content") if isinstance(message, dict) else None
+            if not isinstance(content, list):
+                continue
+            for item in content:
                 text = item.get("text", "") if isinstance(item, dict) else ""
-                if text and not text.startswith("<timestamp>"):
-                    return text.splitlines()[0][:48]
+                if not isinstance(text, str) or not text or text.startswith("<timestamp>"):
+                    continue
+                first_line = text.splitlines()[0]
+                if first_line.strip():
+                    return first_line[:48]
         return ""
     try:
         return WATCH.read_tail_cached(path, read, retention_days=LOOKBACK_DAYS) or ""

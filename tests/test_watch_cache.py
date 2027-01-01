@@ -311,6 +311,33 @@ class WatchCacheTests(unittest.TestCase):
                 self.assertNotIn(str(gone), manager._generation)
                 self.assertEqual(manager.read_jsonl(str(kept), json.loads), [{'id': 2}])
 
+    def test_cursor_title_skips_malformed_tail_records(self):
+        from agents import cursor
+        valid = {"role": "user", "message": {"content": [{"text": "synthetic prior title"}]}}
+        malformed = [
+            None, [], 7,
+            {"role": "user", "message": None},
+            {"role": "user", "message": {"content": None}},
+            {"role": "user", "message": {"content": [{"text": 42}]}},
+            {"role": "user", "message": {"content": [{"text": "\n"}]}},
+        ]
+        with tempfile.TemporaryDirectory() as d:
+            with patch.object(cursor, 'WATCH', FileWatchManager()):
+                for i, bad in enumerate(malformed):
+                    with self.subTest(record=bad):
+                        path = Path(d, str(i) + '.jsonl')
+                        path.write_text(json.dumps(valid) + '\n' + json.dumps(bad) + '\n', encoding='utf-8')
+                        self.assertEqual(cursor._title(str(path)), "synthetic prior title")
+
+    def test_cursor_title_uses_valid_item_after_invalid_item(self):
+        from agents import cursor
+        record = {"role": "user", "message": {"content": [{"text": 42}, {"text": "synthetic latest title\nsecond line"}]}}
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d, 'session.jsonl')
+            path.write_text(json.dumps(record) + '\n', encoding='utf-8')
+            with patch.object(cursor, 'WATCH', FileWatchManager()):
+                self.assertEqual(cursor._title(str(path)), "synthetic latest title")
+
     def test_cursor_tail_titles_release_expired_and_deleted_records_below_capacity(self):
         import time
         from agents import base, cursor
