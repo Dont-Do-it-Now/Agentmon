@@ -23,6 +23,7 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
+from functools import lru_cache
 import traceback
 
 import psutil
@@ -211,6 +212,7 @@ def _llm_tile(name: str, color: str, bg: str,
 
 # ---- 세션 타일 ----
 
+@lru_cache(maxsize=128)
 def _mix(hex_color: str, other: str, t: float) -> str:
     """두 색을 t(0~1) 비율로 섞는다."""
     a = [int(hex_color[i:i + 2], 16) for i in (1, 3, 5)]

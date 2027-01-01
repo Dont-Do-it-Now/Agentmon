@@ -174,13 +174,14 @@ def _draw_status_icon(d: ImageDraw.ImageDraw, status: str,
 
 
 def _fit(d: ImageDraw.ImageDraw, text: str, size: int, max_w: int,
-         path: str = FONT_PATH) -> ImageFont.FreeTypeFont:
-    while size > 12:
+         path: str = FONT_PATH, *, minimum: int | None = None) -> ImageFont.FreeTypeFont:
+    lower_size = 12 if minimum is None else minimum
+    while size > lower_size:
         f = _font(path, size)
         if d.textlength(text, font=f) <= max_w:
             return f
         size -= 2
-    return _font(path, size)
+    return _font(path, size if minimum is None else max(size, minimum))
 
 
 def _clip(d: ImageDraw.ImageDraw, text: str, font: ImageFont.FreeTypeFont, max_w: int) -> str:
@@ -203,9 +204,9 @@ def _render_session(d: ImageDraw.ImageDraw, btn: Button) -> None:
     d.text((x, 22), _clip(d, btn.header, head, ICON - pad - x), font=head,
            fill=btn.header_fg or btn.fg, anchor="lm")
     if btn.title:
-        f = _fit(d, btn.title, 30, w, BOLD_PATH)
-        if f.size < 24:  # 너무 작아지면 24 로 두고 말줄임
-            f = _font(BOLD_PATH, 24)
+        # 제목은 24pt 아래로 작아지지 않는다. 표시하지 않을 크기는
+        # 측정하지 않고 바로 24pt에서 말줄임한다.
+        f = _fit(d, btn.title, 30, w, BOLD_PATH, minimum=24)
         d.text((ICON / 2, 64), _clip(d, btn.title, f, w), font=f, fill=btn.fg, anchor="mm")
     if btn.sub:
         f = _font(FONT_PATH, 17)

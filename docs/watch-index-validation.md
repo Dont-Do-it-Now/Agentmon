@@ -84,3 +84,39 @@ The 90%-expired fixture has 90% fewer candidate regex matches;
 the explicit common-pattern check verifies one regex lookup per query.
 Timing depends on shared machine load, and the result is not a measurement
 of application idle CPU, real Windows watcher, hardware, or real session data.
+
+## Offline tile rendering
+
+The session title renderer always displayed at least 24pt, but the font-fit
+loop previously measured 22pt through 14pt before discarding those results.
+It now stops at the display minimum. Other font-fit callers keep their
+historical behavior. Palette mixing also uses a bounded 128-entry cache of
+color strings (no session text), avoiding repeated RGB conversion for the
+same static colors.
+
+Run against the prior revision from the repository root:
+
+```sh
+mkdir -p /tmp/agentmon-render-before
+git show 12f4e99e980f3cd95895c9910c4c4c6efecc546e:dashboard.py > /tmp/agentmon-render-before/dashboard.py
+git show 12f4e99e980f3cd95895c9910c4c4c6efecc546e:d200.py > /tmp/agentmon-render-before/d200.py
+python docs/bench_render_hotpath.py /tmp/agentmon-render-before \
+  --font /usr/share/fonts/truetype/dejavu/DejaVuSans.ttf \
+  --bold-font /usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf
+```
+
+Linux Python 3.12.16, Pillow 13.0.0, fixed synthetic nine-session page in
+both blink phases (18 tiles), including long and short text. Actual tile
+data fields and all rendered PNG bytes were identical. Eight warmups and
+100 paired randomized-order samples, milliseconds per 18 tiles
+(P50/P95/P99, nearest-rank tails):
+
+| Fixture | Before | After |
+| --- | --- | --- |
+| Session tile data | 0.252 / 0.386 / 0.496 | 0.080 / 0.140 / 0.311 |
+| PNG rendering | 82.219 / 114.817 / 161.693 | 76.933 / 103.085 / 110.784 |
+
+New regression tests failed before and all 43 unit tests pass after.
+This is an offline fixture with the same Linux font files on both builds,
+not a measurement of Windows rendering, hardware throughput, process-wide
+idle CPU or memory. No hardware or live session was accessed.
