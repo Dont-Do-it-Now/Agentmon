@@ -94,3 +94,21 @@ class ClaudeContracts(unittest.TestCase):
             self.assertIsNone(claude.live())
         self.assertIn("RuntimeError", output.getvalue())
         self.assertNotIn(secret, output.getvalue())
+
+
+class HerdrCacheContracts(unittest.TestCase):
+    def test_closed_terminal_details_are_removed_from_cache(self):
+        from agents import herdr
+        terminals = [{"address": "live", "agent": "codex", "status": "working"}]
+        def hc(command, target):
+            if command == "ls":
+                return {"terminals": terminals}
+            return {"foreground": {"pid": 123}, "labels": {}}
+        with (
+            patch.object(herdr, "_ls_cache", (0.0, [])),
+            patch.object(herdr, "_get_cache", {"closed": (100.0, {})}),
+            patch.object(herdr.time, "time", return_value=200.0),
+            patch.object(herdr, "_hc", side_effect=hc),
+        ):
+            self.assertEqual(len(herdr._terminals()), 1)
+            self.assertEqual(set(herdr._get_cache), {"live"})

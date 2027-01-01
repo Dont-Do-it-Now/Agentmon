@@ -100,6 +100,10 @@ def _terminals() -> list[dict]:
         out.append({**t, "cwd": fg.get("cwd") or t.get("cwd") or "",
                     "status": status, "pid": fg.get("pid"),
                     "title": d.get("title") or ""})
+    # Prune details for terminals no longer reported by a successful listing.
+    active_addresses = {terminal["address"] for terminal in out}
+    for address in _get_cache.keys() - active_addresses:
+        del _get_cache[address]
     _ls_cache = (time.time(), out)
     return out
 
