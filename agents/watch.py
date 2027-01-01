@@ -371,10 +371,14 @@ class FileWatchManager:
             state = self._jsonl.setdefault(key, _Jsonl())
             state.retention_days = retention_days
         with state.lock:
+            with self._lock:
+                generation = self._generation.setdefault(key[0], 0)
             try:
                 st = os.stat(path)
                 marker = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
-                if state.identity == marker:
+                # Like incremental JSONL readers, tail caches invalidate
+                # on replacement events even when filesystem metadata matches.
+                if state.identity == marker and state.generation == generation:
                     return state.records[0] if state.records else None
                 with open(path, "rb") as fp:
                     METRICS.add("file_reads")
@@ -382,6 +386,7 @@ class FileWatchManager:
                     lines = fp.read().decode("utf-8", "ignore").splitlines()
                 value = reader(lines)
                 state.identity = marker
+                state.generation = generation
                 state.records[:] = [value]
                 return value
             except FileNotFoundError:

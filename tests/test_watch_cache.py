@@ -289,6 +289,61 @@ class WatchCacheTests(unittest.TestCase):
             manager._apply(d, 'rename_new', path.name)
             self.assertEqual(manager.read_jsonl(str(path), json.loads), [{'id': 2}])
 
+    def test_tail_reader_reparses_same_size_and_mtime_replacement_event(self):
+        import time
+        with tempfile.TemporaryDirectory() as d:
+            manager = FileWatchManager()
+            path = Path(d, "fixture.jsonl")
+            path.write_text("old title\n", encoding="utf-8")
+            parsed = []
+            def parse(lines):
+                parsed.append(tuple(lines))
+                return lines[-1]
+            self.assertEqual(manager.read_tail_cached(str(path), parse), "old title")
+            self.assertEqual(manager.read_tail_cached(str(path), parse), "old title")
+            self.assertEqual(len(parsed), 1)
+            st = path.stat()
+            path.write_text("new title\n", encoding="utf-8")
+            os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns))
+            self.assertEqual(path.stat().st_size, st.st_size)
+            self.assertEqual(path.stat().st_mtime_ns, st.st_mtime_ns)
+            # Simulate only the already-supported watcher replacement event;
+            # the path need not be in the index for a cached reader.
+            manager._apply(d, "rename_new", path.name)
+            self.assertEqual(manager.read_tail_cached(str(path), parse), "new title")
+            self.assertEqual(manager.read_tail_cached(str(path), parse), "new title")
+            self.assertEqual(len(parsed), 2)
+            path.unlink()
+            manager._apply(d, "remove", path.name)
+            self.assertIsNone(manager.read_tail_cached(str(path), parse))
+            with manager._lock:
+                manager._prune_locked(time.time())
+            self.assertNotIn(str(path), manager._generation)
+
+    def test_tail_replacement_during_parse_invalidates_next_read(self):
+        with tempfile.TemporaryDirectory() as d:
+            manager = FileWatchManager()
+            path = Path(d, "fixture.jsonl")
+            path.write_text("old title\n", encoding="utf-8")
+            entered, release = threading.Event(), threading.Event()
+            def parse(lines):
+                entered.set()
+                if not release.wait(5):
+                    self.fail("reader was not released")
+                return lines[-1]
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                first = pool.submit(manager.read_tail_cached, str(path), parse)
+                try:
+                    self.assertTrue(entered.wait(5))
+                    st = path.stat()
+                    path.write_text("new title\n", encoding="utf-8")
+                    os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns))
+                    manager._apply(d, "rename_new", path.name)
+                finally:
+                    release.set()
+                self.assertEqual(first.result(timeout=5), "old title")
+            self.assertEqual(manager.read_tail_cached(str(path), parse), "new title")
+
     def test_deleted_cached_jsonl_is_released_below_capacity(self):
         import time
         with tempfile.TemporaryDirectory() as d:
