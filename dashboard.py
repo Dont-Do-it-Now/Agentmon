@@ -31,6 +31,7 @@ from d200 import SMALL_BACKGROUND, WRITE_STALL_SEC, Button, D200, InputEvent
 from agents import (AGENT_COLOR, AGENT_LABEL, AGENTS, MODULES, AgentSession, Limit,
                     Window, merge_sessions, until)
 from agents import herdr as _herdr
+from agents.base import LOOKBACK_DAYS
 from agents.metrics import METRICS
 from panel import render_usage_panel_wide
 from aquarium import Aquarium
@@ -53,7 +54,7 @@ DYNAMIC_LIMIT_BUTTON = 12
 STATE_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "logs", "state.json")
 LOG_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "logs", "dashboard.log")
 RUNTIME_PATH = os.path.join(os.path.dirname(LOG_PATH), "runtime.json")
-ACK_KEEP_SEC = 2 * 86400
+ACK_KEEP_SEC = LOOKBACK_DAYS * 86400  # 확인한 세션 버전(mtime)을 수집 범위 동안 보존
 _exit_reason = "정상 종료 경로 미확인"
 _runtime_started_at = ""
 
@@ -269,7 +270,7 @@ class Dashboard:
         self._optional_activity: dict[str, float] = {}
         self.show_used = False        # 한도 타일: False=남은 %, True=사용 %
         self.dynamic_key: str | None = None  # 하단 12번: 사용자가 고른 선택 에이전트
-        # acks: 세션 key → 확인한 시각. baseline: 처음 실행 전에 끝난 세션은 확인한 것으로 본다
+        # acks: 세션 key → 확인한 완료 버전 mtime. baseline: 처음 실행 전에 끝난 세션은 확인한 것으로 본다
         self.acks, self.baseline = _load_state()
         _save_state(self.acks, self.baseline)
         self.blink_on = True
@@ -335,11 +336,15 @@ class Dashboard:
                 s = self._pressed_sessions.pop(ev.index, None)
                 if s is None:
                     return
-                self.acks[s.key] = time.time()
-                for current in self.sessions:
-                    if current.key == s.key and current.mtime == s.mtime:
-                        current.seen = True
-                        break
+                # A press can span a session state change. Acknowledge only
+                # the completed version that was actually visible at press.
+                if s.state == "done":
+                    self.acks[s.key] = max(self.acks.get(s.key, 0.0), s.mtime)
+                    for current in self.sessions:
+                        if (current.key == s.key and current.mtime == s.mtime
+                                and current.state == "done"):
+                            current.seen = True
+                            break
                 acks = dict(self.acks)
             if self._focus_future is not None:
                 self._focus_future.cancel()

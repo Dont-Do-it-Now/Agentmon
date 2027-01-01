@@ -1,5 +1,7 @@
 """Exercise real deck input and page rendering with synthetic sessions, no HID."""
 import threading
+import tempfile
+from pathlib import Path
 import unittest
 from unittest.mock import MagicMock, patch
 
@@ -42,6 +44,49 @@ class SessionFilterTests(unittest.TestCase):
         with (patch.object(dashboard, 'render_usage_panel_wide', return_value=b'panel'),
               patch.object(self.dash.aquarium, 'buttons', return_value={i: dashboard.Button(title='Fish') for i in range(10)})):
             self.dash._render_session_page()
+
+    def test_button_hold_does_not_acknowledge_new_completion(self):
+        with patch('agents._herdr.statuses', return_value=None), patch('agents.time.time', return_value=110.0):
+            for state in ('running', 'needs_input', 'done'):
+                with self.subTest(state=state):
+                    pressed = AgentSession(MODULES[0].KEY, state, 'project', 100.0, state=state)
+                    finished = AgentSession(MODULES[0].KEY, state, 'project', 105.0, state='done')
+                    self.dash.acks.clear()
+                    self.dash.sessions = [pressed]
+                    self.dash._visible_sessions = [pressed]
+                    self.dash.on_event(InputEvent(0, 'button', 'press', 1))
+                    self.dash.sessions = [finished]
+                    with patch.object(self.dash.focus_pool, 'submit') as focus:
+                        self.dash.on_event(InputEvent(0, 'button', 'release', 0))
+                        focus.assert_called_once()
+                    self.assertFalse(finished.seen)
+                    merged = merge_sessions([finished], self.dash.acks)
+                    self.assertEqual([x.key for x in merged], [finished.key])
+                    self.assertFalse(merged[0].seen)
+
+    def test_done_tile_acknowledges_only_visible_version_and_still_focuses(self):
+        done = AgentSession(MODULES[0].KEY, 'done', 'project', 100.0, state='done')
+        self.dash.sessions = [done]
+        self.dash._visible_sessions = [done]
+        with patch('agents._herdr.statuses', return_value=None), patch('agents.time.time', return_value=110.0), \
+             patch.object(self.dash.focus_pool, 'submit') as focus:
+            self.dash.on_event(InputEvent(0, 'button', 'press', 1))
+            self.dash.on_event(InputEvent(0, 'button', 'release', 0))
+            focus.assert_called_once()
+            self.assertEqual(self.dash.acks[done.key], done.mtime)
+            self.assertTrue(done.seen)
+            self.assertEqual(merge_sessions([done], self.dash.acks), [])
+
+    def test_ack_version_retained_for_older_available_session_after_restart(self):
+        now = 10 * 86400.0
+        older = now - 3 * 86400.0
+        expired = now - 9 * 86400.0
+        with tempfile.TemporaryDirectory() as directory:
+            path = str(Path(directory) / 'state.json')
+            with patch.object(dashboard, 'STATE_PATH', path), \
+                 patch.object(dashboard.time, 'time', return_value=now):
+                dashboard._save_state({'older': older, 'expired': expired}, 0.0)
+                self.assertEqual(dashboard._load_state(), ({'older': older}, 0.0))
 
     def test_long_press_cycles_filter_and_short_press_pages_only_filtered_sessions(self):
         self.next()
