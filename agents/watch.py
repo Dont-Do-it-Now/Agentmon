@@ -9,7 +9,6 @@ import os
 import stat
 import threading
 import time
-from collections import defaultdict
 from dataclasses import dataclass
 from typing import Callable
 from ctypes import wintypes
@@ -58,7 +57,7 @@ class FileWatchManager:
         self._roots: dict[str, set[str]] = {}
         self._patterns: set[str] = set()
         self._jsonl: dict[tuple[str, str], _Jsonl] = {}
-        self._generation: dict[str, int] = defaultdict(int)
+        self._generation: dict[str, int] = {}
         self._threads: dict[str, threading.Thread] = {}
         self._last_rescan = time.monotonic()
 
@@ -139,6 +138,9 @@ class FileWatchManager:
             for key in list(self._jsonl):
                 if key[0] not in keep:
                     self._jsonl.pop(key, None)
+        cached_paths = {key[0] for key in self._jsonl}
+        for path in self._generation.keys() - cached_paths:
+            del self._generation[path]
 
     def _apply(self, root: str, action: str, name: str) -> None:
         METRICS.add("file_events")
@@ -146,15 +148,29 @@ class FileWatchManager:
         with self._lock:
             if action in ("remove", "rename_old"):
                 self._files.pop(path, None)
+                if path in self._generation:
+                    self._generation[path] += 1
+                return
+            # Only indexed session patterns compete for the file budget. Cached
+            # readers still need replacement notifications even outside the patterns.
+            replaced = action in ("add", "rename_new")
+            if replaced and path in self._generation:
                 self._generation[path] += 1
+            normalized = path.replace("\\", "/").lower()
+            if not any(fnmatch.fnmatch(normalized, pattern.replace("\\", "/").lower())
+                       for pattern in self._roots.get(root, ())):
                 return
             try:
                 st = os.stat(path)
             except OSError:
                 return
+            if not stat.S_ISREG(st.st_mode):
+                return
             old = self._files.get(path)
             self._files[path] = _File(path, st.st_size, st.st_mtime_ns)
-            if action in ("add", "rename_new") or (old and st.st_size < old.size):
+            if path in self._generation and (
+                not replaced and old and st.st_size < old.size
+            ):
                 self._generation[path] += 1
 
     def _watch_root(self, root: str) -> None:
@@ -206,7 +222,7 @@ class FileWatchManager:
         cache_key = (path, key or getattr(parser, "__qualname__", repr(parser)))
         with self._lock:
             state = self._jsonl.setdefault(cache_key, _Jsonl())
-            generation = self._generation.get(path, 0)
+            generation = self._generation.setdefault(path, 0)
         try:
             st = os.stat(path)
             identity = (st.st_dev, st.st_ino)
