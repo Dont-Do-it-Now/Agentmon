@@ -441,6 +441,66 @@ class WatchCacheTests(unittest.TestCase):
                 with patch.object(manager, '_start_watcher'):
                     self.assertEqual(manager.files(pattern), sorted(glob.glob(pattern, recursive=True)))
 
+    def test_recursive_bracket_glob_failure_does_not_revisit_equivalent_states(self):
+        from agents import watch
+        pattern = "/synthetic/" + "**/[a]*/" * 5 + "missing.jsonl"
+        candidate = "/synthetic/" + "alpha/" * 14 + "other.jsonl"
+        with patch.object(watch.fnmatch, "fnmatchcase", wraps=watch.fnmatch.fnmatchcase) as match:
+            self.assertFalse(FileWatchManager._matches(candidate, pattern))
+            # A path/pattern state can be evaluated once despite multiple
+            # recursive wildcard decompositions reaching the same state.
+            self.assertLessEqual(match.call_count, 300)
+
+    def test_many_recursive_bracket_glob_components_do_not_overflow_call_stack(self):
+        pattern = "/synthetic/" + "**/" * 1200 + "[a]*"
+        self.assertTrue(FileWatchManager._matches("/synthetic/alpha", pattern))
+
+    def test_recursive_bracket_glob_randomized_reference_parity(self):
+        import fnmatch
+        import random
+        rng = random.Random(21)
+        parts_pool = ["alpha", "beta", "c", ".hidden", "a.jsonl", "b.txt", ""]
+        token_pool = ["**", "[ab]*", "*.jsonl", ".hidden", "*", "a?", "[!b]*"]
+        def reference(parts,tokens):
+            if not tokens:return not parts
+            token=tokens[0]
+            if token=="**":
+                return reference(parts,tokens[1:]) or (bool(parts) and not parts[0].startswith(".") and reference(parts[1:],tokens))
+            return bool(parts) and (not parts[0].startswith(".") or token.startswith(".")) and fnmatch.fnmatchcase(parts[0],token) and reference(parts[1:],tokens[1:])
+        for _ in range(1000):
+            parts=["","synthetic"]+[rng.choice(parts_pool) for _ in range(rng.randrange(7))]
+            tokens=["","synthetic","**","[ab]*","**"]+[rng.choice(token_pool) for _ in range(rng.randrange(5))]
+            self.assertEqual(FileWatchManager._matches("/".join(parts),"/".join(tokens)),reference(parts,tokens),(parts,tokens))
+
+    def test_recursive_bracket_glob_retains_hidden_and_zero_depth_semantics(self):
+        patterns = [
+            "/synthetic/**/[ab]*/**/*.jsonl",
+            "/synthetic/**/[a]*",
+            "/synthetic/**/**/[b]*/**",
+            "/synthetic/**/.hidden/**/[ab]*.jsonl",
+        ]
+        cases = [
+            "/synthetic/alpha/test.jsonl", "/synthetic/beta/test.jsonl",
+            "/synthetic/nested/alpha/deep/a.jsonl", "/synthetic/alpha/.hidden/a.jsonl",
+            "/synthetic/.hidden/a.jsonl", "/synthetic/a/b", "/synthetic/beta",
+            "/synthetic/alpha", "/synthetic/alpha/subdir/not-json",
+        ]
+        import fnmatch
+        def reference(path, pattern):
+            parts, tokens = path.lower().split("/"), pattern.lower().split("/")
+            def visit(i,j):
+                if j == len(tokens):
+                    return i == len(parts)
+                token = tokens[j]
+                if token == "**":
+                    return visit(i,j+1) or (i<len(parts) and not parts[i].startswith(".") and visit(i+1,j))
+                return (i<len(parts) and (not parts[i].startswith(".") or token.startswith("."))
+                        and fnmatch.fnmatchcase(parts[i],token) and visit(i+1,j+1))
+            return visit(0,0)
+        for pattern in patterns:
+            for candidate in cases:
+                self.assertEqual(FileWatchManager._matches(candidate, pattern),reference(candidate,pattern),(candidate,pattern))
+
     def test_events_for_unrelated_files_do_not_fill_index(self):
         with tempfile.TemporaryDirectory() as d:
             manager = FileWatchManager()

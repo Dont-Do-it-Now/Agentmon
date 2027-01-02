@@ -56,6 +56,36 @@ def _read_observed_bytes(stream, length: int, observed: os.stat_result) -> bytes
     return data
 
 
+class _GlobSearchBudgetExceeded(Exception):
+    pass
+
+
+def _match_glob_states(parts: list[str], tokens: list[str]) -> bool:
+    """Bound backtracking and avoid recursion for deep or ambiguous globs."""
+    pending = [(0, 0)]
+    visited: set[tuple[int, int]] = set()
+    while pending:
+        p, t = pending.pop()
+        state = (p, t)
+        if state in visited:
+            continue
+        visited.add(state)
+        if t == len(tokens):
+            if p == len(parts):
+                return True
+            continue
+        token = tokens[t]
+        if token == "**":
+            if p < len(parts) and not parts[p].startswith("."):
+                pending.append((p + 1, t))
+            pending.append((p, t + 1))
+        elif (p < len(parts)
+              and (not parts[p].startswith(".") or token.startswith("."))
+              and fnmatch.fnmatchcase(parts[p], token)):
+            pending.append((p + 1, t + 1))
+    return False
+
+
 class FileWatchManager:
     """ReadDirectoryChangesW 기반 공통 파일 인덱스.
 
@@ -122,11 +152,21 @@ class FileWatchManager:
         tokens = pattern.replace("\\", "/").lower().split("/")
         parts = normalized.split("/")
 
+        recursive = tokens.count("**")
+        if recursive > 128:
+            return _match_glob_states(parts, tokens)
+        budget = 128 if recursive > 1 else None
+
         def match(p: int, t: int) -> bool:
+            nonlocal budget
             while t < len(tokens):
                 token = tokens[t]
                 if token == "**":
                     while p <= len(parts):
+                        if budget is not None:
+                            if budget == 0:
+                                raise _GlobSearchBudgetExceeded
+                            budget -= 1
                         if match(p, t + 1):
                             return True
                         if p == len(parts) or parts[p].startswith("."):
@@ -141,7 +181,12 @@ class FileWatchManager:
                 t += 1
             return p == len(parts)
 
-        return match(0, 0)
+        try:
+            return match(0, 0)
+        except _GlobSearchBudgetExceeded:
+            # The usual greedy path is cheap. Ambiguous recurring patterns
+            # switch to a unique-state search before backtracking explodes.
+            return _match_glob_states(parts, tokens)
 
     def register(self, pattern: str) -> None:
         pattern = os.path.abspath(pattern).replace("/", os.sep)
