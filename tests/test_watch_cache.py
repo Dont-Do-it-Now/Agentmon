@@ -126,6 +126,63 @@ class WatchCacheTests(unittest.TestCase):
                 os.utime(path, ns=(stamp.st_atime_ns, stamp.st_mtime_ns + 1000000000))
                 self.assertEqual(codex._context(str(path)), 0.8)
 
+    def test_claude_context_skips_malformed_records_and_accepts_zero_usage(self):
+        from agents import claude
+
+        def record(used, **extra):
+            return {"type": "assistant", "gitBranch": "fixture", "message": {
+                "role": "assistant", "model": "claude-sonnet-5",
+                "usage": {"input_tokens": used, **extra},
+            }}
+
+        invalid = [
+            ["assistant", "usage"], {"type": "assistant", "message": "usage"},
+            {"type": "assistant", "message": {"usage": "bad"}},
+            {"type": "assistant", "message": {"usage": {}}},
+            record(-1), record(float("nan")), record(float("inf")), record(True), record("5"),
+            record(50, cache_read_input_tokens=-2),
+            {"type": "user", "message": record(90000)["message"]},
+        ]
+        with tempfile.TemporaryDirectory() as d:
+            manager = FileWatchManager()
+            with patch.object(claude, "_path_cache", {}), patch.object(claude, "WATCH", manager, create=True), \
+                 patch.object(claude.glob, "glob", side_effect=AssertionError("must not search real sessions")):
+                for i, bad in enumerate(invalid):
+                    with self.subTest(record=i):
+                        path = Path(d, f"context-{i}.jsonl")
+                        claude._path_cache[str(i)] = str(path)
+                        path.write_text(json.dumps(record(20000)) + "\n" + json.dumps(bad) + "\n")
+                        self.assertEqual(claude._context(str(i)), ("Sonnet-5.0", "fixture", 0.1))
+                path = Path(d, "zero.jsonl")
+                claude._path_cache["zero"] = str(path)
+                path.write_text(json.dumps(record(20000)) + "\n" + json.dumps(record(0)) + "\n")
+                self.assertEqual(claude._context("zero"), ("Sonnet-5.0", "fixture", 0.0))
+                path = Path(d, "cached.jsonl")
+                claude._path_cache["cached"] = str(path)
+                path.write_text(json.dumps(record(50000, cache_creation_input_tokens=30000,
+                                                  cache_read_input_tokens=20000)) + "\n")
+                self.assertEqual(claude._context("cached"), ("Sonnet-5.0", "fixture", 0.5))
+
+    def test_claude_context_cache_refreshes_equal_size_and_isolates_parser(self):
+        from agents import claude, codex
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d, "synthetic.jsonl")
+            first = '{"type":"assistant","gitBranch":"fixture","message":{"model":"claude-sonnet-5","usage":{"input_tokens":20000}}}\n'
+            later = first.replace('20000', '80000')
+            token = '{"payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":20},"model_context_window":100}}}\n'
+            manager = FileWatchManager()
+            with patch.object(claude, "_path_cache", {"fixture": str(path)}), \
+                 patch.object(claude, "WATCH", manager, create=True), patch.object(codex, "WATCH", manager), \
+                 patch.object(claude.glob, "glob", side_effect=AssertionError("must not search real sessions")):
+                path.write_text(first + token)
+                self.assertEqual(claude._context("fixture"), ("Sonnet-5.0", "fixture", 0.1))
+                self.assertEqual(codex._context(str(path)), 0.2)
+                stamp = path.stat()
+                path.write_text(later + token)
+                os.utime(path, ns=(stamp.st_atime_ns, stamp.st_mtime_ns + 1000000000))
+                self.assertEqual(claude._context("fixture"), ("Sonnet-5.0", "fixture", 0.4))
+                self.assertEqual(codex._context(str(path)), 0.2)
+
     def test_named_tail_readers_do_not_share_incompatible_cached_values(self):
         with tempfile.TemporaryDirectory() as d:
             path = Path(d, "fixture.jsonl")

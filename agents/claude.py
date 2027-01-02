@@ -10,15 +10,17 @@ from __future__ import annotations
 
 import glob
 import json
+import math
 import os
 import platform
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 
-from .base import (HOME, AgentSession, Limit, Window, format_model_effort, http_json,
+from .base import (HOME, LOOKBACK_DAYS, AgentSession, Limit, Window, format_model_effort, http_json,
                    incremental_jsonl, parse_ts, process_exists, project_name, recent_files,
-                   tail_lines, window)
+                   window)
+from .watch import WATCH
 
 KEY = "claude"
 LABEL = "Claude"
@@ -60,7 +62,6 @@ def refresh() -> None:
 # ---- 세션 ----
 
 _path_cache: dict[str, str] = {}
-_ctx_cache: dict[str, tuple[int, tuple[str, str, float | None]]] = {}
 
 
 def _model_name(mid: str) -> str:
@@ -107,6 +108,46 @@ def current_model() -> str:
     return format_model_effort(_model_name(mid), effort)
 
 
+def _context_metadata(lines: list[str]) -> tuple[str, str, float | None]:
+    """Read the latest valid local assistant context measurement."""
+    token_fields = ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens")
+    for line in reversed(lines):
+        if '"assistant"' not in line or '"usage"' not in line:
+            continue
+        try:
+            record = json.loads(line)
+        except (ValueError, RecursionError):
+            continue
+        message = record.get("message") if isinstance(record, dict) else None
+        if not isinstance(message, dict):
+            continue
+        kind = record.get("type")
+        if kind != "assistant" and not (kind is None and message.get("role") == "assistant"):
+            continue
+        usage = message.get("usage")
+        if not isinstance(usage, dict) or not any(key in usage for key in token_fields):
+            continue
+        counts = [usage.get(key, 0) for key in token_fields]
+        if any(type(number) not in (int, float)
+               or (isinstance(number, float) and not math.isfinite(number))
+               or number < 0 for number in counts):
+            continue
+        try:
+            used = sum(counts)
+        except OverflowError:
+            continue
+        if isinstance(used, float) and not math.isfinite(used):
+            continue
+        model = message.get("model")
+        mid = model if isinstance(model, str) else ""
+        branch = record.get("gitBranch")
+        branch = branch if isinstance(branch, str) else ""
+        limit = 1_000_000 if "[1m]" in mid or used > 200_000 else 200_000
+        ratio = 1.0 if used >= limit else used / limit
+        return _model_name(mid), branch, ratio
+    return "", "", None
+
+
 def _context(sid: str) -> tuple[str, str, float | None]:
     """(모델, 브랜치, 컨텍스트 사용률) — 트랜스크립트 마지막 assistant 메시지 기준."""
     path = _path_cache.get(sid)
@@ -115,33 +156,8 @@ def _context(sid: str) -> tuple[str, str, float | None]:
         if not hits:
             return "", "", None
         path = _path_cache[sid] = hits[0]
-    try:
-        size = os.path.getsize(path)
-        hit = _ctx_cache.get(path)
-        if hit and hit[0] == size:
-            return hit[1]
-        result: tuple[str, str, float | None] = ("", "", None)
-        for line in reversed(tail_lines(path, size)):
-            if '"assistant"' not in line or '"usage"' not in line:
-                continue
-            try:
-                d = json.loads(line)
-            except ValueError:
-                continue
-            m = d.get("message") or {}
-            u = m.get("usage") or {}
-            used = (u.get("input_tokens", 0) + u.get("cache_creation_input_tokens", 0)
-                    + u.get("cache_read_input_tokens", 0))
-            if not used:
-                continue
-            mid = m.get("model") or ""
-            limit = 1_000_000 if "[1m]" in mid or used > 200_000 else 200_000
-            result = (_model_name(mid), d.get("gitBranch") or "", min(1.0, used / limit))
-            break
-        _ctx_cache[path] = (size, result)
-        return result
-    except OSError:
-        return "", "", None
+    return WATCH.read_tail_cached(path, _context_metadata, size=262144,
+                                  retention_days=LOOKBACK_DAYS, reader_key="claude-context") or ("", "", None)
 
 
 def _app_viewed(host: str) -> bool:
