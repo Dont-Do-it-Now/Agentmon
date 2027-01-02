@@ -341,14 +341,22 @@ class FileWatchManager:
                 lines = data.splitlines(keepends=True)
                 pending = lines.pop() if lines and not lines[-1].endswith((b"\n", b"\r")) else b""
                 additions = []
-                for raw in lines:
-                    METRICS.add("jsonl_lines")
-                    try:
-                        value = parser(raw.decode("utf-8", "ignore"))
-                    except (ValueError, TypeError, UnicodeError):
-                        continue
-                    if value is not None:
-                        additions.extend(value if isinstance(value, list) else [value])
+                attempted = 0
+                try:
+                    for raw in lines:
+                        attempted += 1
+                        try:
+                            value = parser(raw.decode("utf-8", "ignore"))
+                        except (ValueError, TypeError, UnicodeError):
+                            continue
+                        if value is not None:
+                            additions.extend(value if isinstance(value, list) else [value])
+                finally:
+                    # Publish the same attempted-record count once per read.
+                    # Avoid acquiring the global metrics lock for each line,
+                    # including parser failures and skipped malformed records.
+                    if attempted:
+                        METRICS.add("jsonl_lines", attempted)
                 # Publish only after all records are parsed. A failed read or
                 # parser leaves the previous offset and complete records intact.
                 if replaced:

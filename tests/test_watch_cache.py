@@ -53,6 +53,34 @@ class WatchCacheTests(unittest.TestCase):
             self.assertEqual(manager.read_jsonl(str(path), fail_second, key="fixture"), [])
             self.assertEqual(manager.read_jsonl(str(path), json.loads, key="fixture"), [{"id": 1}, {"id": 2}])
 
+    def test_jsonl_metrics_are_batched_and_count_attempts_on_failure(self):
+        from agents.watch import METRICS
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d, "fixture.jsonl")
+            path.write_bytes(b'{"id":1}\n{"id":2}\r\n{"id":3}\r{"id":4}\n{"id":5}')
+            manager = FileWatchManager()
+            with patch.object(METRICS, "add", wraps=METRICS.add) as add:
+                result = manager.read_jsonl(str(path), json.loads, key="fixture")
+                self.assertEqual(result, [{"id": n} for n in range(1, 5)])
+                self.assertEqual([c.args for c in add.call_args_list if c.args[0] == "jsonl_lines"],
+                                 [("jsonl_lines", 4)])
+                with path.open("ab") as f:
+                    f.write(b'\n{"id":6}\n{"id":7}\n')
+                add.reset_mock()
+
+                def fail(raw):
+                    val = json.loads(raw)
+                    if val["id"] == 6:
+                        raise OSError("synthetic failure")
+                    return val
+
+                self.assertEqual(manager.read_jsonl(str(path), fail, key="fixture"),
+                                 [{"id": n} for n in range(1, 5)])
+                self.assertEqual([c.args for c in add.call_args_list if c.args[0] == "jsonl_lines"],
+                                 [("jsonl_lines", 2)])
+                self.assertEqual(manager.read_jsonl(str(path), json.loads, key="fixture"),
+                                 [{"id": n} for n in range(1, 8)])
+
     def test_concurrent_tail_reader_reuses_completed_value(self):
         with tempfile.TemporaryDirectory() as d:
             path = Path(d, "fixture.jsonl")
