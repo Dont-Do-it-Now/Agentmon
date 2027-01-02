@@ -58,6 +58,7 @@ class AgentContracts(unittest.TestCase):
         import sqlite3
         import tempfile
         import json
+        from contextlib import closing
         from datetime import datetime, timezone
         from agents import antigravity as agy
         now=datetime(2026,1,2,0,0,0,tzinfo=timezone.utc).timestamp()
@@ -73,9 +74,11 @@ class AgentContracts(unittest.TestCase):
         ]
         with tempfile.TemporaryDirectory() as tmp:
             database=Path(tmp)/"synthetic.db"
-            with sqlite3.connect(database) as conn:
+            with closing(sqlite3.connect(database)) as conn, conn:
                 conn.execute("CREATE TABLE conversation_summaries (conversation_id, title, status, not_fully_idle, last_modified_time, workspace_uris, killed, parent_conversation_id)")
                 conn.executemany("INSERT INTO conversation_summaries VALUES (?,?,?,?,?,?,?,?)",rows)
+            with self.assertRaises(sqlite3.ProgrammingError):
+                conn.execute("SELECT 1")
             original=database.read_bytes()
             with patch.object(agy,"_CLI_DB",str(database)),patch.object(agy,"_cli_alive",return_value=True), \
                  patch.object(agy.time,"time",return_value=now),patch.object(agy,"_cli_context",return_value=("Synthetic",0.25)) as context:

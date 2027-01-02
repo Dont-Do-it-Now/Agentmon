@@ -1,6 +1,6 @@
 """Actual read-only SQLite parser, synthetic rows only; no live process/provider."""
 import argparse
-from contextlib import ExitStack
+from contextlib import ExitStack, closing
 from dataclasses import asdict
 from datetime import datetime, timezone
 import importlib.util
@@ -40,7 +40,7 @@ def main():
           for i in range(30)]
     with tempfile.TemporaryDirectory() as tmp:
         db=Path(tmp)/"synthetic.db"
-        with sqlite3.connect(db) as conn:
+        with closing(sqlite3.connect(db)) as conn, conn:
             conn.execute("CREATE TABLE conversation_summaries (conversation_id, title, status, not_fully_idle, last_modified_time, workspace_uris, killed, parent_conversation_id)")
             conn.executemany("INSERT INTO conversation_summaries VALUES (?,?,?,?,?,?,?,?)",rows)
         original=db.read_bytes()
