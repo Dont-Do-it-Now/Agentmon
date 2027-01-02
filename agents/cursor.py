@@ -11,6 +11,7 @@ from __future__ import annotations
 import glob
 import json
 import os
+import re
 import shutil
 import subprocess
 import time
@@ -57,29 +58,52 @@ def _project(path: str) -> str:
     return name.replace("-", " ")[-14:] or "Cursor"
 
 
-def _title(path: str) -> str:
-    def read(lines: list[str]) -> str:
-        for line in reversed(lines):
-            try:
-                d = json.loads(line)
-            except ValueError:
-                continue
-            if not isinstance(d, dict) or d.get("role") != "user":
-                continue
-            message = d.get("message")
-            content = message.get("content") if isinstance(message, dict) else None
-            if not isinstance(content, list):
-                continue
-            for item in content:
-                text = item.get("text", "") if isinstance(item, dict) else ""
-                if not isinstance(text, str) or not text or text.startswith("<timestamp>"):
-                    continue
-                first_line = text.splitlines()[0]
-                if first_line.strip():
-                    return first_line[:48]
+_TITLE_FIRST_VISIBLE = re.compile(r"\S")
+_TITLE_LINE_BREAK = re.compile(r"[\r\n\v\f\x1c-\x1e\x85\u2028\u2029]")
+
+
+def _first_title_line(text: str) -> str:
+    # Small prompts need no regex search or large allocation safeguard.
+    if len(text) <= 128:
+        for line in text.splitlines():
+            visible = line.strip()
+            if visible:
+                return "" if visible.startswith("<timestamp>") else visible[:48].rstrip()
         return ""
+    first = _TITLE_FIRST_VISIBLE.search(text)
+    if first is None or text.startswith("<timestamp>", first.start()):
+        return ""
+    # Only the visible line prefix is required. Do not split and allocate
+    # every line of a long pasted request just to display 48 characters.
+    start = first.start()
+    end = min(len(text), start + 48)
+    line_break = _TITLE_LINE_BREAK.search(text, start, end)
+    return text[start:line_break.start() if line_break else end].rstrip()
+
+
+def _title_from_lines(lines: list[str]) -> str:
+    for line in reversed(lines):
+        try:
+            d = json.loads(line)
+        except (ValueError, RecursionError):
+            continue
+        if not isinstance(d, dict) or d.get("role") != "user":
+            continue
+        message = d.get("message")
+        content = message.get("content") if isinstance(message, dict) else None
+        if not isinstance(content, list):
+            continue
+        for item in content:
+            text = item.get("text", "") if isinstance(item, dict) else ""
+            if isinstance(text, str) and (title := _first_title_line(text)):
+                return title
+    return ""
+
+
+def _title(path: str) -> str:
     try:
-        return WATCH.read_tail_cached(path, read, retention_days=LOOKBACK_DAYS) or ""
+        return WATCH.read_tail_cached(path, _title_from_lines, retention_days=LOOKBACK_DAYS,
+                                      reader_key="cursor-title") or ""
     except (ValueError, TypeError, AttributeError):
         return ""
 

@@ -710,6 +710,37 @@ class WatchCacheTests(unittest.TestCase):
                         path.write_text(json.dumps(valid) + '\n' + json.dumps(bad) + '\n', encoding='utf-8')
                         self.assertEqual(cursor._title(str(path)), "synthetic prior title")
 
+    def test_cursor_title_prefers_latest_meaningful_line_after_blank_prefix(self):
+        from agents import cursor
+        def record(*texts):
+            return json.dumps({"role":"user","message":{"content":[{"text":t} for t in texts]}})
+        for prefix in ("\n", "  \r\n\t", "\u2028 \u2029", "\x85\r"):
+            with self.subTest(prefix=prefix):
+                lines=[record("Older prompt"), record(prefix+"    한글 latest title\nmore details")]
+                with patch.object(cursor.WATCH,"read_tail_cached",side_effect=lambda path,reader,**kwargs:reader(lines)):
+                    self.assertEqual(cursor._title("synthetic.jsonl"),"한글 latest title")
+
+    def test_cursor_title_skips_deeply_nested_malformed_tail_record(self):
+        from agents import cursor
+        record=json.dumps({"role":"user","message":{"content":[{"text":"synthetic previous title"}]}})
+        malformed = "["*2000+"0"+"]"*2000
+        lines=[record,malformed]
+        original = json.loads
+        def decode(line):
+            if line == malformed:
+                raise RecursionError("synthetic decoder nesting limit")
+            return original(line)
+        with patch.object(cursor.json,"loads",side_effect=decode), \
+             patch.object(cursor.WATCH,"read_tail_cached",side_effect=lambda path,reader,**kwargs:reader(lines)):
+            self.assertEqual(cursor._title("synthetic.jsonl"),"synthetic previous title")
+
+    def test_cursor_title_preserves_timestamp_filter_and_bounded_visible_line(self):
+        from agents import cursor
+        text="  "+("한글🙂"*20)+"\nother"
+        lines=[json.dumps({"role":"user","message":{"content":[{"text":" \n<timestamp>fixture</timestamp>"},{"text":text}]}})]
+        with patch.object(cursor.WATCH,"read_tail_cached",side_effect=lambda path,reader,**kwargs:reader(lines)):
+            self.assertEqual(cursor._title("synthetic.jsonl"),("한글🙂"*20)[:48])
+
     def test_cursor_title_uses_valid_item_after_invalid_item(self):
         from agents import cursor
         record = {"role": "user", "message": {"content": [{"text": 42}, {"text": "synthetic latest title\nsecond line"}]}}
@@ -718,6 +749,28 @@ class WatchCacheTests(unittest.TestCase):
             path.write_text(json.dumps(record) + '\n', encoding='utf-8')
             with patch.object(cursor, 'WATCH', FileWatchManager()):
                 self.assertEqual(cursor._title(str(path)), "synthetic latest title")
+
+    def test_cursor_title_reader_does_not_share_an_unnamed_tail_interpretation(self):
+        from agents import cursor
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d, "fixture.jsonl")
+            path.write_text(json.dumps({"role":"user","message":{"content":[{"text":"synthetic title"}]}}))
+            manager = FileWatchManager()
+            self.assertEqual(manager.read_tail_cached(str(path),lambda lines:"other interpretation"),"other interpretation")
+            with patch.object(cursor,"WATCH",manager):
+                self.assertEqual(cursor._title(str(path)),"synthetic title")
+
+    def test_cursor_visible_line_matches_splitlines_reference(self):
+        from agents import cursor
+        import random
+        rng=random.Random(22)
+        pool=["a","한","🙂"," ","\n","\r","\t","\v","\f","\x1c","\x1d","\x1e","\x85","\u2028","\u2029","\u200d"]
+        for _ in range(1000):
+            text="".join(rng.choices(pool,k=rng.randrange(160)))
+            if rng.randrange(5)==0:text=" \n<timestamp>fixture</timestamp>\n"+text
+            visible=next((line.strip() for line in text.splitlines() if line.strip()),"")
+            expected="" if visible.startswith("<timestamp>") else visible[:48].rstrip()
+            self.assertEqual(cursor._first_title_line(text),expected)
 
     def test_cursor_tail_titles_release_expired_and_deleted_records_below_capacity(self):
         import time
