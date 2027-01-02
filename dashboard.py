@@ -15,6 +15,7 @@ import atexit
 import ctypes
 import faulthandler
 import json
+import math
 import os
 import signal
 import subprocess
@@ -119,12 +120,45 @@ def _log_thread_exception(args) -> None:
 threading.excepthook = _log_thread_exception
 
 
+def _state_timestamp(value: object) -> float | None:
+    # JSON numbers and older numeric strings are supported. Booleans and
+    # non-finite/negative values are not valid completion timestamps.
+    if type(value) not in (int, float, str):
+        return None
+    try:
+        stamp = float(value)
+    except (ValueError, OverflowError):
+        return None
+    return stamp if math.isfinite(stamp) and stamp >= 0 else None
+
+
 def _load_state() -> tuple[dict[str, float], float]:
     try:
-        d = json.load(open(STATE_PATH, encoding="utf-8"))
-        return {k: float(v) for k, v in d.get("acks", {}).items()}, float(d["baseline"])
-    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        with open(STATE_PATH, encoding="utf-8") as fp:
+            data = json.load(fp)
+    except (OSError, ValueError, TypeError, RecursionError):
         return {}, time.time()
+    if not isinstance(data, dict):
+        return {}, time.time()
+
+    # A single malformed field must not discard unrelated valid local
+    # completion markers or reset a known baseline.
+    baseline = _state_timestamp(data.get("baseline"))
+    acks: dict[str, float] = {}
+    raw_acks = data.get("acks")
+    if isinstance(raw_acks, dict):
+        upper = math.inf
+        for key, value in raw_acks.items():
+            # Normally saved markers are already floats. Avoid conversion
+            # and helper dispatch while still rejecting NaN and infinity.
+            if type(value) is float:
+                if 0 <= value < upper:
+                    acks[key] = value
+            else:
+                stamp = _state_timestamp(value)
+                if stamp is not None:
+                    acks[key] = stamp
+    return acks, time.time() if baseline is None else baseline
 
 
 def _save_state(acks: dict[str, float], baseline: float) -> None:

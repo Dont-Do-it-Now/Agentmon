@@ -1,5 +1,7 @@
 """Exercise real deck input and page rendering with synthetic sessions, no HID."""
 import threading
+import io
+import json
 import tempfile
 from pathlib import Path
 import unittest
@@ -87,6 +89,34 @@ class SessionFilterTests(unittest.TestCase):
                  patch.object(dashboard.time, 'time', return_value=now):
                 dashboard._save_state({'older': older, 'expired': expired}, 0.0)
                 self.assertEqual(dashboard._load_state(), ({'older': older}, 0.0))
+
+    def test_local_state_loader_preserves_valid_ack_fields_when_one_is_malformed(self):
+        payload = {"baseline": 0, "acks": {"known": 123, "legacy": "45.5", "invalid": "bad",
+                                            "nan": float("nan"), "inf": float("inf"),
+                                            "negative": -1, "boolean": True, "huge": 10 ** 1000}}
+        stream = io.StringIO(json.dumps(payload))
+        with patch.object(dashboard, "open", return_value=stream, create=True), \
+             patch.object(dashboard.time, "time", return_value=999.0):
+            self.assertEqual(dashboard._load_state(), ({"known": 123.0, "legacy": 45.5}, 0.0))
+        self.assertTrue(stream.closed)
+
+    def test_invalid_local_baseline_keeps_valid_ack_and_uses_existing_fallback(self):
+        for baseline in (None, -1, True, float("nan"), float("inf"), 10 ** 1000):
+            with self.subTest(baseline=type(baseline).__name__):
+                stream = io.StringIO(json.dumps({"baseline": baseline, "acks": {"known": 123}}))
+                with patch.object(dashboard, "open", return_value=stream, create=True), \
+                     patch.object(dashboard.time, "time", return_value=999.0):
+                    self.assertEqual(dashboard._load_state(), ({"known": 123.0}, 999.0))
+                self.assertTrue(stream.closed)
+
+    def test_local_state_file_is_closed_on_success_and_parse_failure(self):
+        for text, expected in [('{"baseline":0,"acks":{"key":2}}', ({"key": 2.0}, 0.0)),
+                               ("invalid JSON", ({}, 999.0))]:
+            stream = io.StringIO(text)
+            with patch.object(dashboard, "open", return_value=stream, create=True), \
+                 patch.object(dashboard.time, "time", return_value=999.0):
+                self.assertEqual(dashboard._load_state(), expected)
+            self.assertTrue(stream.closed)
 
     def test_long_press_cycles_filter_and_short_press_pages_only_filtered_sessions(self):
         self.next()
