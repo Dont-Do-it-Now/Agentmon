@@ -180,17 +180,39 @@ def iso(s: str | None) -> float:
 def window(raw: dict | None, pct_key: str, reset_key: str) -> Window:
     if not isinstance(raw, dict):
         return Window()
+
+    # A malformed field must not discard the other known measurement.
+    # Accept the existing numeric-string format but never invent usage
+    # from booleans, non-finite values or values outside a percentage.
     pct = raw.get(pct_key)
     reset = raw.get(reset_key)
-    reset_dt = None
-    if isinstance(reset, (int, float)):
-        reset_dt = datetime.fromtimestamp(reset, timezone.utc)
-    elif isinstance(reset, str):
+    if pct is None and reset is None:
+        return Window()
+    used = None
+    if type(pct) is float:
+        if 0 <= pct <= 100:
+            used = pct
+    elif type(pct) in (int, str):
         try:
-            reset_dt = parse_ts(reset)
-        except ValueError:
+            number = float(pct)
+            if 0 <= number <= 100:
+                used = number
+        except (ValueError, OverflowError):
             pass
-    return Window(float(pct) if pct is not None else None, reset_dt)
+
+    reset_dt = None
+    try:
+        if type(reset) in (int, float):
+            reset_dt = datetime.fromtimestamp(reset, timezone.utc)
+        elif isinstance(reset, str):
+            candidate = parse_ts(reset)
+            # A local timestamp with no offset has no known timezone;
+            # do not compare it to an aware UTC clock or guess its zone.
+            if candidate.tzinfo is not None:
+                reset_dt = candidate
+    except (ValueError, OverflowError, OSError):
+        pass
+    return Window(used, reset_dt)
 
 
 def http_json(url: str, headers: dict, body: dict | None = None, timeout: float = 10) -> dict:

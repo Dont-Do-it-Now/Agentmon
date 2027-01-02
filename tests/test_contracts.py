@@ -15,6 +15,35 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class AgentContracts(unittest.TestCase):
+    def test_local_window_metadata_preserves_valid_measurements_independently(self):
+        from datetime import datetime, timezone
+        from agents.base import window, until
+        expected_reset = datetime.fromtimestamp(1700000000, timezone.utc)
+        for pct in (0, 100, 12.5, "47.25"):
+            with self.subTest(pct=pct):
+                result = window({"p": pct, "r": 1700000000}, "p", "r")
+                self.assertEqual(result.used_percent, float(pct))
+                self.assertEqual(result.resets_at, expected_reset)
+        for pct in (float("nan"), float("inf"), -1, 101, True, [], {}, "bad", 10 ** 1000):
+            with self.subTest(pct_type=type(pct).__name__):
+                result = window({"p": pct, "r": 1700000000}, "p", "r")
+                self.assertIsNone(result.used_percent)
+                self.assertEqual(result.resets_at, expected_reset)
+        result = window({"p": "12.5", "r": "2026-01-01T09:00:00+09:00"}, "p", "r")
+        self.assertEqual(result.used_percent, 12.5)
+        self.assertEqual(result.resets_at, datetime(2026, 1, 1, tzinfo=timezone.utc))
+        self.assertEqual(until(result.resets_at, datetime(2025, 12, 31, 23, tzinfo=timezone.utc)), "1h00m")
+
+    def test_local_window_invalid_reset_does_not_break_known_percentage(self):
+        from agents.base import window, until
+        for reset in (float("nan"), float("inf"), 10 ** 1000, True, {}, [], "invalid",
+                      "2026-01-01", "2026-01-01T09:00:00"):
+            with self.subTest(reset_type=type(reset).__name__):
+                result = window({"p": 42, "r": reset}, "p", "r")
+                self.assertEqual(result.used_percent, 42.0)
+                self.assertIsNone(result.resets_at)
+                self.assertEqual(until(result.resets_at), "-")
+
     def test_registry_identity_and_keys(self):
         self.assertGreaterEqual(len(agents.MODULES), 2)
         self.assertEqual(len(agents.AGENTS), len(agents.MODULES))
