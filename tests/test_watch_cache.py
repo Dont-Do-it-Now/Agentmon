@@ -40,6 +40,99 @@ class WatchCacheTests(unittest.TestCase):
                 self.assertEqual(first.result(timeout=5), [{"id": 1}])
                 self.assertEqual(second.result(timeout=5), [{"id": 1}])
 
+    def test_jsonl_replacement_between_stat_and_open_cannot_merge_generations(self):
+        import builtins
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d, "fixture.jsonl")
+            replacement = Path(d, "replacement.jsonl")
+            path.write_text('{"id": 1}\n')
+            manager = FileWatchManager()
+            self.assertEqual(manager.read_jsonl(str(path), json.loads, "fixture"), [{"id": 1}])
+            with path.open("a") as f:
+                f.write('{"id": 2}\n')
+            replacement.write_text('{"id": 3}\n{"id": 4}\n')
+            original_open = builtins.open
+            swapped = False
+            def swap_before_open(name, *args, **kwargs):
+                nonlocal swapped
+                if Path(name) == path and not swapped:
+                    swapped = True
+                    os.replace(replacement, path)
+                return original_open(name, *args, **kwargs)
+            with patch("builtins.open", side_effect=swap_before_open):
+                self.assertEqual(manager.read_jsonl(str(path), json.loads, "fixture"), [{"id": 1}])
+            self.assertTrue(swapped)
+            self.assertEqual(manager.read_jsonl(str(path), json.loads, "fixture"), [{"id": 3}, {"id": 4}])
+
+    def test_tail_replacement_between_stat_and_open_is_not_published(self):
+        import builtins
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d, "fixture.jsonl")
+            replacement = Path(d, "replacement.jsonl")
+            path.write_text("old title\n")
+            replacement.write_text("new title\n")
+            manager = FileWatchManager()
+            original_open = builtins.open
+            swapped = False
+            def swap_before_open(name, *args, **kwargs):
+                nonlocal swapped
+                if Path(name) == path and not swapped:
+                    swapped = True
+                    os.replace(replacement, path)
+                return original_open(name, *args, **kwargs)
+            with patch("builtins.open", side_effect=swap_before_open):
+                self.assertIsNone(manager.read_tail_cached(str(path), lambda lines: lines[-1]))
+            self.assertTrue(swapped)
+            self.assertEqual(manager.read_tail_cached(str(path), lambda lines: lines[-1]), "new title")
+
+    def test_same_inode_same_length_edit_before_read_is_not_published(self):
+        import builtins
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d, "fixture.jsonl")
+            path.write_text("old title\n")
+            observed = path.stat()
+            manager = FileWatchManager()
+            original_open = builtins.open
+            edited = False
+            def edit_before_open(name, *args, **kwargs):
+                nonlocal edited
+                if Path(name) == path and not edited:
+                    edited = True
+                    path.write_text("new title\n")
+                    os.utime(path, ns=(observed.st_atime_ns, observed.st_mtime_ns + 1000000000))
+                return original_open(name, *args, **kwargs)
+            with patch("builtins.open", side_effect=edit_before_open):
+                self.assertIsNone(manager.read_tail_cached(str(path), lambda lines: lines[-1]))
+            self.assertTrue(edited)
+            self.assertEqual(path.stat().st_ino, observed.st_ino)
+            self.assertEqual(path.stat().st_size, observed.st_size)
+            self.assertEqual(manager.read_tail_cached(str(path), lambda lines: lines[-1]), "new title")
+
+    def test_short_read_after_truncation_does_not_publish_partial_cache(self):
+        import builtins
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d, "fixture.jsonl")
+            path.write_text('{"id": 1}\n')
+            manager = FileWatchManager()
+            self.assertEqual(manager.read_jsonl(str(path), json.loads, "fixture"), [{"id": 1}])
+            state = manager._jsonl[(str(path), "fixture")]
+            original_marker = (state.identity, state.mtime_ns, state.offset)
+            with path.open("a") as f:
+                f.write('{"id": 2}\n')
+            original_open = builtins.open
+            truncated = False
+            def truncate_before_open(name, *args, **kwargs):
+                nonlocal truncated
+                if Path(name) == path and not truncated:
+                    truncated = True
+                    path.write_text('{"id": 3}\n')
+                return original_open(name, *args, **kwargs)
+            with patch("builtins.open", side_effect=truncate_before_open):
+                self.assertEqual(manager.read_jsonl(str(path), json.loads, "fixture"), [{"id": 1}])
+            self.assertTrue(truncated)
+            self.assertEqual((state.identity, state.mtime_ns, state.offset), original_marker)
+            self.assertEqual(manager.read_jsonl(str(path), json.loads, "fixture"), [{"id": 3}])
+
     def test_failed_jsonl_parser_does_not_publish_offset_or_partial_records(self):
         with tempfile.TemporaryDirectory() as d:
             path = Path(d, "fixture.jsonl")
@@ -194,6 +287,17 @@ class WatchCacheTests(unittest.TestCase):
                                                        reader_key="count"), 1)
             self.assertEqual(manager.read_tail_cached(str(path), lambda lines: "unexpected",
                                                        reader_key="title"), "synthetic")
+
+    def test_tail_hits_do_not_create_unused_cache_states_or_locks(self):
+        from agents import watch
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d, "fixture.jsonl")
+            path.write_text("synthetic title\n")
+            manager = FileWatchManager()
+            with patch.object(watch, "_Jsonl", wraps=watch._Jsonl) as create:
+                for _ in range(20):
+                    self.assertEqual(manager.read_tail_cached(str(path), lambda lines: lines[-1]), "synthetic title")
+            self.assertEqual(create.call_count, 1)
 
     def test_concurrent_tail_reader_reuses_completed_value(self):
         with tempfile.TemporaryDirectory() as d:

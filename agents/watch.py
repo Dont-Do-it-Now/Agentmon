@@ -41,6 +41,21 @@ class _Jsonl:
             self.records = []
 
 
+def _read_observed_bytes(stream, length: int, observed: os.stat_result) -> bytes | None:
+    """Reject a short read or different file generation before parsing."""
+    data = stream.read(length)
+    if len(data) != length:
+        return None
+    opened = os.fstat(stream.fileno())
+    if (opened.st_dev != observed.st_dev or opened.st_ino != observed.st_ino
+            or opened.st_size < observed.st_size
+            or (opened.st_size == observed.st_size and opened.st_mtime_ns != observed.st_mtime_ns)):
+        return None
+    # Growth on the same descriptor is allowed: only the observed prefix
+    # was read, and the next call will process the appended bytes.
+    return data
+
+
 class FileWatchManager:
     """ReadDirectoryChangesW 기반 공통 파일 인덱스.
 
@@ -335,7 +350,9 @@ class FileWatchManager:
                 with open(path, "rb") as fp:
                     METRICS.add("file_reads")
                     fp.seek(offset)
-                    data = fp.read(st.st_size - offset)
+                    data = _read_observed_bytes(fp, st.st_size - offset, st)
+                    if data is None:
+                        return state.records
                     next_offset = fp.tell()
                 data = (b"" if replaced else state.pending) + data
                 lines = data.splitlines(keepends=True)
@@ -377,7 +394,9 @@ class FileWatchManager:
         # Readers may interpret the same tail bytes differently.
         key = (os.path.abspath(path), f"tail:{size}:{reader_key}" if reader_key else f"tail:{size}")
         with self._lock:
-            state = self._jsonl.setdefault(key, _Jsonl())
+            state = self._jsonl.get(key)
+            if state is None:
+                state = self._jsonl[key] = _Jsonl()
             state.retention_days = retention_days
         with state.lock:
             with self._lock:
@@ -396,7 +415,10 @@ class FileWatchManager:
                     # next read rather than expanding this snapshot.
                     length = min(max(0, size), st.st_size)
                     fp.seek(st.st_size - length)
-                    lines = fp.read(length).decode("utf-8", "ignore").splitlines()
+                    data = _read_observed_bytes(fp, length, st)
+                    if data is None:
+                        return None
+                    lines = data.decode("utf-8", "ignore").splitlines()
                 value = reader(lines)
                 state.identity = marker
                 state.generation = generation
