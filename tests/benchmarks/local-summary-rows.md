@@ -1,0 +1,7 @@
+# Recover valid rows in local summary inventory
+
+SQLite's dynamic types and malformed JSON workspace lists could throw from the read-only CLI summary parser and hide all otherwise valid rows. Reject nonstring/empty IDs and invalid timestamps, normalize title/status fields without leaking nested values, skip malformed workspace URI candidates, and treat a nonnumeric busy flag as unknown rather than true. Preserve valid waiting/running states, workspace/project and same-folder supersession. ISO timestamp parsing remains nanosecond-to-microsecond compatible and timezone offset semantics unchanged; invalid input returns the documented zero sentinel. No query, process discovery, connection, provider, device, session control or remote access behavior changed.
+
+Actual synthetic SQLite file with mixed valid/malformed rows and mocked process/context boundaries, exact database bytes before/after: red four error subcases across two tests, final focused2/2 and full85/85. Valid ordinary rows including latest same-folder supersession retain exact fields.
+
+Actual 30-row valid SQLite synthetic baseline and candidate, ten read-only calls per sample, 100 alternating pairs; exact all 30 record fields each iteration, database bytes unchanged. P50/P95/P99 13.895/22.338/59.498→13.936/21.606/119.629ms. Median near parity, shared-runner tails noisy; correctness not performance claim. No actual sessions/provider/device/native rendering.

@@ -249,19 +249,34 @@ def _cli_sessions() -> list[AgentSession]:
 
     seen_cwds: set[str] = set()
     for cid, title, status, not_fully_idle, last_mod, uris_raw in rows:
+        if not isinstance(cid, str) or not cid:
+            continue
         mod = iso(last_mod)
         if not mod or now - mod > _CLI_LOOKBACK_SEC:
             continue
+        # SQLite's dynamic types can contain malformed summary fields. A
+        # broken row or workspace URI must not discard the other local rows.
+        title = title if isinstance(title, str) else ""
+        status = status if isinstance(status, str) else ""
         cwd = ""
         try:
             uris = json.loads(uris_raw or "[]")
-            if uris:
-                cwd = _uri_to_path(uris[0])
-        except (ValueError, TypeError):
-            pass
-        if "WAITING" in (status or ""):
+        except (ValueError, TypeError, RecursionError):
+            uris = []
+        if isinstance(uris, list):
+            for uri in uris:
+                if not isinstance(uri, str) or not uri:
+                    continue
+                try:
+                    cwd = _uri_to_path(uri)
+                except (ValueError, UnicodeError):
+                    continue
+                if cwd:
+                    break
+        active_flag = type(not_fully_idle) in (int, bool) and bool(not_fully_idle)
+        if "WAITING" in status:
             state = "needs_input"
-        elif (status == "CASCADE_RUN_STATUS_RUNNING" or bool(not_fully_idle)) and alive and now - mod <= _CLI_STALE_SEC:
+        elif (status == "CASCADE_RUN_STATUS_RUNNING" or active_flag) and alive and now - mod <= _CLI_STALE_SEC:
             state = "running"
         else:
             state = "done"

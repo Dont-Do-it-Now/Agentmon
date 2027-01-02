@@ -174,12 +174,12 @@ def parse_ts(s: str) -> datetime:
 
 def iso(s: str | None) -> float:
     """ISO 시각 → epoch. 실패하면 0."""
-    if not s:
+    if not isinstance(s, str) or not s:
         return 0.0
     try:
         # 나노초 자릿수는 마이크로초로 자른다
         return parse_ts(re.sub(r"(\.\d{6})\d+", r"\1", s)).timestamp()
-    except ValueError:
+    except (ValueError, OverflowError, OSError):
         return 0.0
 
 

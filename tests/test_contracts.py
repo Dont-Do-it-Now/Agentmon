@@ -44,6 +44,56 @@ class AgentContracts(unittest.TestCase):
                 self.assertIsNone(result.resets_at)
                 self.assertEqual(until(result.resets_at), "-")
 
+    def test_local_summary_timestamp_ignores_wrong_shapes_and_preserves_iso_precision(self):
+        from datetime import datetime, timezone
+        from agents.base import iso
+        for value in (123,b"bad",[],{},True,None,"invalid"):
+            with self.subTest(value=type(value).__name__):
+                self.assertEqual(iso(value),0.0)
+        expected=datetime(2026,1,1,0,0,0,123456,tzinfo=timezone.utc).timestamp()
+        self.assertEqual(iso("2026-01-01T00:00:00.123456789Z"),expected)
+        self.assertEqual(iso("2026-01-01T09:00:00.123456+09:00"),expected)
+
+    def test_synthetic_local_summary_rows_keep_valid_neighbours_and_safe_labels(self):
+        import sqlite3
+        import tempfile
+        import json
+        from datetime import datetime, timezone
+        from agents import antigravity as agy
+        now=datetime(2026,1,2,0,0,0,tzinfo=timezone.utc).timestamp()
+        rows=[
+            ("good","Known title","CASCADE_RUN_STATUS_RUNNING",1,"2026-01-01T23:59:58Z",json.dumps(["file:///fixture/project"]),0,""),
+            ("waiting","Waiting title","WAITING_FOR_INPUT",0,"2026-01-01T23:59:57Z",json.dumps(["file:///fixture/wait"]),0,""),
+            ("bad-timestamp","Bad timestamp","",0,123,"[]",0,""),
+            ("bad-headers",456,789,"not a flag","2026-01-01T23:59:56Z",json.dumps({"invalid":"synthetic-private"}),0,""),
+            ("bad-uri","URI fallback","",0,"2026-01-01T23:59:55Z",json.dumps([123,"http://[broken","file:///fixture/fallback"]),0,""),
+            ("older","Older title","",0,"2026-01-01T23:59:55Z",json.dumps(["file:///fixture/project"]),0,""),
+            (123,"Bad id","",0,"2026-01-01T23:59:54Z","[]",0,""),
+            ("killed","Killed","",0,"2026-01-01T23:59:53Z","[]",1,""),
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            database=Path(tmp)/"synthetic.db"
+            with sqlite3.connect(database) as conn:
+                conn.execute("CREATE TABLE conversation_summaries (conversation_id, title, status, not_fully_idle, last_modified_time, workspace_uris, killed, parent_conversation_id)")
+                conn.executemany("INSERT INTO conversation_summaries VALUES (?,?,?,?,?,?,?,?)",rows)
+            original=database.read_bytes()
+            with patch.object(agy,"_CLI_DB",str(database)),patch.object(agy,"_cli_alive",return_value=True), \
+                 patch.object(agy.time,"time",return_value=now),patch.object(agy,"_cli_context",return_value=("Synthetic",0.25)) as context:
+                result=agy._cli_sessions()
+            self.assertEqual(database.read_bytes(),original)
+            by_id={row.session_id:row for row in result}
+            self.assertEqual(set(by_id),{"good","waiting","bad-headers","bad-uri","older"})
+            self.assertEqual(by_id["good"].project,"project")
+            self.assertEqual(by_id["good"].state,"running")
+            self.assertEqual(by_id["waiting"].state,"needs_input")
+            self.assertEqual(by_id["bad-headers"].title,"")
+            self.assertEqual(by_id["bad-headers"].project,"AGY")
+            self.assertEqual(by_id["bad-headers"].state,"done")
+            self.assertEqual(by_id["bad-uri"].project,"fallback")
+            self.assertTrue(by_id["older"].seen)
+            self.assertFalse(by_id["good"].seen)
+            self.assertEqual({call.args[0] for call in context.call_args_list},set(by_id))
+
     def test_registry_identity_and_keys(self):
         self.assertGreaterEqual(len(agents.MODULES), 2)
         self.assertEqual(len(agents.AGENTS), len(agents.MODULES))
