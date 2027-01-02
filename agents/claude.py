@@ -270,11 +270,28 @@ def _token() -> str:
 
 def _load_usage_cache() -> tuple[float, tuple[Window, Window]] | None:
     try:
-        d = json.load(open(USAGE_CACHE, encoding="utf-8"))
-        saved = float(d["saved_at"])
-        limits = tuple(Window(float(w["used_percent"]), parse_ts(w["resets_at"])) for w in d["limits"])
-        return saved, limits  # type: ignore[return-value]
-    except (OSError, ValueError, KeyError, TypeError):
+        with open(USAGE_CACHE, encoding="utf-8") as stream:
+            d = json.load(stream)
+        if not isinstance(d, dict):
+            return None
+        raw_saved = d.get("saved_at")
+        if type(raw_saved) not in (int, float, str):
+            return None
+        saved = float(raw_saved)
+        if not math.isfinite(saved) or saved < 0:
+            return None
+        rows = d.get("limits")
+        if not isinstance(rows, list) or len(rows) != 2:
+            return None
+        # The writer deliberately stores null percentages and empty reset
+        # strings. Read each known field independently, just as live metadata
+        # is normalized, instead of losing both windows on one missing value.
+        primary = window(rows[0], "used_percent", "resets_at")
+        secondary = window(rows[1], "used_percent", "resets_at")
+        if primary.used_percent is None and secondary.used_percent is None:
+            return None
+        return saved, (primary, secondary)
+    except (OSError, ValueError, OverflowError, TypeError):
         return None
 
 

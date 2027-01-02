@@ -96,6 +96,60 @@ class AgentContracts(unittest.TestCase):
 
 
 class ClaudeContracts(unittest.TestCase):
+    def test_local_usage_cache_roundtrip_preserves_independent_known_window_fields(self):
+        from datetime import datetime, timezone
+        from tempfile import TemporaryDirectory
+        from agents.base import Window
+        reset = datetime(2026, 1, 2, tzinfo=timezone.utc)
+        cases = [(Window(42.0, None), Window(None, reset)),
+                 (Window(None, None), Window(0.0, reset)),
+                 (Window(100.0, reset), Window(20.5, reset))]
+        with TemporaryDirectory() as tmp:
+            cache = Path(tmp) / "synthetic.json"
+            with patch.object(claude, "USAGE_CACHE", str(cache)), patch.object(claude.time, "time", return_value=1000):
+                for limits in cases:
+                    with self.subTest(limits=limits):
+                        claude._save_usage_cache(limits)
+                        self.assertEqual(claude._load_usage_cache(), (1000.0, limits))
+
+    def test_invalid_local_usage_cache_fields_cannot_hide_other_valid_window(self):
+        import json
+        from datetime import datetime, timezone
+        from tempfile import TemporaryDirectory
+        from agents.base import Window
+        reset = datetime(2026, 1, 2, tzinfo=timezone.utc)
+        valid = {"used_percent": "32.5", "resets_at": reset.isoformat()}
+        invalid_rows = [None, [], {}, {"used_percent": True, "resets_at": "bad"},
+                        {"used_percent": float("nan"), "resets_at": "2026-01-02T00:00:00"},
+                        {"used_percent": 101, "resets_at": 10**1000}]
+        with TemporaryDirectory() as tmp:
+            cache = Path(tmp) / "synthetic.json"
+            with patch.object(claude, "USAGE_CACHE", str(cache)):
+                for malformed in invalid_rows:
+                    with self.subTest(malformed=type(malformed).__name__):
+                        cache.write_text(json.dumps({"saved_at": 1000, "limits": [malformed, valid]}))
+                        self.assertEqual(claude._load_usage_cache(), (1000.0, (Window(), Window(32.5, reset))))
+
+    def test_local_usage_cache_rejects_invalid_envelope_without_misleading_snapshot(self):
+        import json
+        from tempfile import TemporaryDirectory
+        valid = {"used_percent": 30, "resets_at": "2026-01-02T00:00:00Z"}
+        malformed = [None, [], {"saved_at": None, "limits": [valid, valid]},
+                     {"saved_at": True, "limits": [valid, valid]},
+                     {"saved_at": float("inf"), "limits": [valid, valid]},
+                     {"saved_at": -1, "limits": [valid, valid]},
+                     {"saved_at": 1000, "limits": [valid]},
+                     {"saved_at": 1000, "limits": [valid, valid, valid]},
+                     {"saved_at": 1000, "limits": {}},
+                     {"saved_at": 1000, "limits": [{}, {}]}]
+        with TemporaryDirectory() as tmp:
+            cache = Path(tmp) / "synthetic.json"
+            with patch.object(claude, "USAGE_CACHE", str(cache)):
+                for document in malformed:
+                    with self.subTest(document=type(document).__name__):
+                        cache.write_text(json.dumps(document))
+                        self.assertIsNone(claude._load_usage_cache())
+
     def test_quota_provider_is_cached_for_at_least_120_seconds(self):
         with (
             patch.object(claude, "_live_cache", (0.0, None)),
