@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import glob
 import json
+import math
 import os
 import platform
 import shutil
@@ -23,7 +24,8 @@ from dataclasses import dataclass, field
 from urllib.parse import unquote, urlparse
 
 from .base import (HOME, AgentSession, Limit, Window, format_model_effort, iso, project_name,
-                   process_exists, process_name_exists, split_model_effort, tail_lines, window)
+                   process_exists, process_name_exists, split_model_effort, window)
+from .watch import WATCH
 
 KEY = "agy"
 LABEL = "Antigravity"
@@ -179,38 +181,50 @@ def _cli_model_name(mid: str) -> str:
     return " ".join(p.title() for p in parts[:3])
 
 
-_cli_ctx_cache: dict[str, tuple[float, int, tuple[str, float | None]]] = {}
+def _cli_context_metadata(lines: list[str]) -> tuple[str, float | None]:
+    """Latest valid local MODEL measurement; malformed usage cannot mask it."""
+    token_fields = ("input_tokens", "cache_read_tokens")
+    fallback: tuple[str, float | None] = ("", None)
+    for line in reversed(lines):
+        if '"MODEL"' not in line:
+            continue
+        try:
+            record = json.loads(line)
+        except (ValueError, RecursionError):
+            continue
+        if not isinstance(record, dict) or record.get("source") != "MODEL":
+            continue
+        mid = record.get("model")
+        if mid is None:
+            mid = ""
+        if not isinstance(mid, str):
+            continue
+        if not fallback[0]:
+            fallback = (_cli_model_name(mid), None)
+        if not any(key in record for key in token_fields):
+            continue
+        counts = [record.get(key, 0) for key in token_fields]
+        if any(type(number) not in (int, float)
+               or (isinstance(number, float) and not math.isfinite(number))
+               or number < 0 for number in counts):
+            continue
+        try:
+            used = sum(counts)
+        except OverflowError:
+            continue
+        if isinstance(used, float) and not math.isfinite(used):
+            continue
+        # Preserve the existing model-capacity heuristic; do not infer
+        # a measured context from absent or malformed token fields.
+        limit = 200_000 if "claude" in mid.lower() and used <= 200_000 else 1_000_000
+        return _cli_model_name(mid), 1.0 if used >= limit else used / limit
+    return fallback
 
 
 def _cli_context(cid: str) -> tuple[str, float | None]:
     path = f"{_CLI_BRAIN}/{cid}/.system_generated/logs/transcript.jsonl"
-    try:
-        st = os.stat(path)
-    except OSError:
-        return "", None
-    hit = _cli_ctx_cache.get(path)
-    if hit and hit[0] == st.st_mtime and hit[1] == st.st_size:
-        return hit[2]
-    result: tuple[str, float | None] = ("", None)
-    try:
-        for line in reversed(tail_lines(path, st.st_size)):
-            if '"MODEL"' not in line:
-                continue
-            try:
-                d = json.loads(line)
-            except ValueError:
-                continue
-            if d.get("source") != "MODEL":
-                continue
-            mid = d.get("model") or ""
-            used = (d.get("input_tokens") or 0) + (d.get("cache_read_tokens") or 0)
-            limit = 200_000 if "claude" in mid.lower() and used <= 200_000 else 1_000_000
-            result = (_cli_model_name(mid), min(1.0, used / limit) if used else None)
-            break
-    except OSError:
-        pass
-    _cli_ctx_cache[path] = (st.st_mtime, st.st_size, result)
-    return result
+    return WATCH.read_tail_cached(path, _cli_context_metadata, size=262144,
+                                  retention_days=1, reader_key="agy-cli-context") or ("", None)
 
 
 def _cli_sessions() -> list[AgentSession]:

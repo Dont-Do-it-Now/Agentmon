@@ -658,5 +658,74 @@ class WatchCacheTests(unittest.TestCase):
                 self.assertEqual(base.recent_files(pattern), sorted([str(old), str(active)]))
                 self.assertEqual(base.incremental_jsonl(str(old), parse, 'usage'), [{'id': 3}])
 
+    def test_antigravity_cli_context_validates_local_records_and_zero(self):
+        from agents import antigravity as agy
+
+        def record(used, **extra):
+            return {"source": "MODEL", "model": "claude-sonnet-high",
+                    "input_tokens": used, **extra}
+
+        invalid = [["MODEL"], record(-1), record(float("nan")), record(float("inf")),
+                   record(True), record("5"), record(5000, cache_read_tokens=-5),
+                   record(5, model=["claude"]), {"source":"MODEL", "model":"claude-sonnet-high"},
+                   record(5, model=False), record(5, model=[]),
+                   {"source":"USER", "model":"claude-sonnet-high", "input_tokens":90000,
+                    "note":"MODEL"}]
+        with tempfile.TemporaryDirectory() as d, patch.object(agy, "_CLI_BRAIN", d), \
+             patch.object(agy, "WATCH", FileWatchManager(), create=True):
+            def fixture(cid, records):
+                path = Path(d, cid, ".system_generated", "logs", "transcript.jsonl")
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text("".join(json.dumps(r) + "\n" for r in records), encoding="utf-8")
+                return path
+            for i, bad in enumerate(invalid):
+                with self.subTest(record=i):
+                    fixture(str(i), [record(20000), bad])
+                    self.assertEqual(agy._cli_context(str(i)), ("Claude Sonnet", 0.1))
+            fixture("zero", [record(20000), record(0)])
+            self.assertEqual(agy._cli_context("zero"), ("Claude Sonnet", 0.0))
+            fixture("cache", [record(100000, cache_read_tokens=50000)])
+            self.assertEqual(agy._cli_context("cache"), ("Claude Sonnet", 0.75))
+            fixture("large", [record(500000, cache_read_tokens=0)])
+            self.assertEqual(agy._cli_context("large"), ("Claude Sonnet", 0.5))
+            fixture("no-measurement", [invalid[8]])
+            self.assertEqual(agy._cli_context("no-measurement"), ("Claude Sonnet", None))
+
+    def test_antigravity_cli_context_refreshes_same_size_replaced_inode(self):
+        from agents import antigravity as agy
+        with tempfile.TemporaryDirectory() as d, patch.object(agy, "_CLI_BRAIN", d), \
+             patch.object(agy, "WATCH", FileWatchManager(), create=True):
+            path = Path(d, "fixture", ".system_generated","logs","transcript.jsonl")
+            path.parent.mkdir(parents=True)
+            first = '{"source":"MODEL","model":"claude-sonnet-high","input_tokens":20000}\n'
+            path.write_text(first)
+            self.assertEqual(agy._cli_context("fixture"), ("Claude Sonnet", 0.1))
+            stamp = path.stat()
+            replacement = path.with_suffix(".new")
+            replacement.write_text(first.replace("20000","80000"))
+            os.utime(replacement, ns=(stamp.st_atime_ns,stamp.st_mtime_ns))
+            os.replace(replacement,path)
+            self.assertEqual(agy._cli_context("fixture"), ("Claude Sonnet", 0.4))
+
+    def test_antigravity_cli_retention_prunes_only_expired_synthetic_labels(self):
+        from agents import antigravity as agy
+        import time
+        manager = FileWatchManager()
+        with tempfile.TemporaryDirectory() as d, patch.object(agy, "_CLI_BRAIN", d), \
+             patch.object(agy, "WATCH", manager):
+            now = time.time()
+            for i in range(20):
+                path = Path(d, str(i), ".system_generated", "logs", "transcript.jsonl")
+                path.parent.mkdir(parents=True)
+                path.write_text('{"source":"MODEL","model":"gemini-pro","input_tokens":100000}\n')
+                if i < 19:
+                    os.utime(path, (now - 172800, now - 172800))
+                self.assertEqual(agy._cli_context(str(i)), ("Gemini Pro", 0.1))
+            self.assertEqual(len(manager._jsonl), 20)
+            with manager._lock:
+                manager._prune_locked(now)
+            self.assertEqual(len(manager._jsonl), 1)
+            self.assertEqual(agy._cli_context("19"), ("Gemini Pro", 0.1))
+
 if __name__ == '__main__':
     unittest.main()
