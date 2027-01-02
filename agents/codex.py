@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import glob
 import json
+import math
 import os
 import re
 import sqlite3
@@ -18,9 +19,10 @@ from contextlib import closing
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 
-from .base import (HOME, AgentSession, Limit, Window, format_model_effort, http_json, iso,
+from .base import (HOME, LOOKBACK_DAYS, AgentSession, Limit, Window, format_model_effort, http_json, iso,
                    incremental_jsonl, parse_ts, process_name_exists, project_name, recent_files,
-                   tail_lines, window)
+                   window)
+from .watch import WATCH
 
 KEY = "codex"
 LABEL = "Codex"
@@ -63,34 +65,44 @@ def _file_marker(path: str) -> tuple[int, int, int] | None:
         return None
 
 
-_ctx_cache: dict[str, tuple[int, float | None]] = {}
+def _context_ratio(lines: list[str]) -> float | None:
+    """Read the newest structurally valid token-count record."""
+    for line in reversed(lines):
+        if '"token_count"' not in line:
+            continue
+        try:
+            record = json.loads(line)
+        except (ValueError, RecursionError):
+            continue
+        payload = record.get("payload") if isinstance(record, dict) else None
+        if not isinstance(payload, dict) or payload.get("type") != "token_count":
+            continue
+        info = payload.get("info")
+        if not isinstance(info, dict):
+            continue
+        usage = info.get("last_token_usage")
+        if not isinstance(usage, dict):
+            continue
+        used, limit = usage.get("input_tokens"), info.get("model_context_window")
+        if any(type(number) not in (int, float)
+               or (isinstance(number, float) and not math.isfinite(number))
+               for number in (used, limit)):
+            continue
+        if used < 0 or limit <= 0:
+            continue
+        try:
+            # Zero input tokens is a real measurement, not a missing value.
+            return 1.0 if used >= limit else used / limit
+        except OverflowError:
+            continue
+    return None
 
 
 def _context(path: str) -> float | None:
     """롤아웃 마지막 token_count 의 입력 토큰 / model_context_window."""
     path = path.removeprefix("\\\\?\\")
-    try:
-        size = os.path.getsize(path)
-        hit = _ctx_cache.get(path)
-        if hit and hit[0] == size:
-            return hit[1]
-        result = None
-        for line in reversed(tail_lines(path, size)):
-            if '"token_count"' not in line:
-                continue
-            try:
-                info = (json.loads(line).get("payload") or {}).get("info") or {}
-            except ValueError:
-                continue
-            used = (info.get("last_token_usage") or {}).get("input_tokens")
-            limit = info.get("model_context_window")
-            if used and limit:
-                result = min(1.0, used / limit)
-                break
-        _ctx_cache[path] = (size, result)
-        return result
-    except OSError:
-        return None
+    return WATCH.read_tail_cached(path, _context_ratio, size=262144,
+                                  retention_days=LOOKBACK_DAYS, reader_key="codex-context")
 
 
 def _alive() -> bool:

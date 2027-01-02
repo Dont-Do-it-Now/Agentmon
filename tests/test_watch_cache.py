@@ -81,6 +81,63 @@ class WatchCacheTests(unittest.TestCase):
                 self.assertEqual(manager.read_jsonl(str(path), json.loads, key="fixture"),
                                  [{"id": n} for n in range(1, 8)])
 
+    def test_codex_context_skips_malformed_records_and_accepts_zero_usage(self):
+        from agents import codex
+
+        def record(used, limit):
+            return {"payload": {"type": "token_count", "info": {
+                "last_token_usage": {"input_tokens": used},
+                "model_context_window": limit,
+            }}}
+
+        invalid = [
+            ["token_count"], {"payload": "token_count"},
+            {"payload": {"type": "token_count", "info": []}},
+            {"payload": {"type": "token_count", "info": {"last_token_usage": "bad"}}},
+            record(-1, 100), record(1, 0), record(1, -100),
+            record(float("nan"), 100), record(1, float("inf")),
+            record(True, 100), record("10", 100),
+            {"payload": {"type": "other", "info": record(80, 100)["payload"]["info"],
+                         "note": "token_count"}},
+        ]
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d, "context.jsonl")
+            with patch.object(codex, "WATCH", FileWatchManager(), create=True):
+                for i, bad in enumerate(invalid):
+                    with self.subTest(record=i):
+                        fixture = Path(d, f"context-{i}.jsonl")
+                        fixture.write_text(json.dumps(record(20, 100)) + "\n" + json.dumps(bad) + "\n")
+                        self.assertEqual(codex._context(str(fixture)), 0.2)
+                path.write_text(json.dumps(record(20, 100)) + "\n" + json.dumps(record(0, 100)) + "\n")
+                self.assertEqual(codex._context(str(path)), 0.0)
+
+    def test_codex_context_cache_reloads_equal_size_edits(self):
+        from agents import codex
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d, "context.jsonl")
+            first = '{"payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":20},"model_context_window":100}}}\n'
+            second = first.replace('20', '80')
+            self.assertEqual(len(first), len(second))
+            with patch.object(codex, "WATCH", FileWatchManager(), create=True):
+                path.write_text(first)
+                self.assertEqual(codex._context(str(path)), 0.2)
+                stamp = path.stat()
+                path.write_text(second)
+                os.utime(path, ns=(stamp.st_atime_ns, stamp.st_mtime_ns + 1000000000))
+                self.assertEqual(codex._context(str(path)), 0.8)
+
+    def test_named_tail_readers_do_not_share_incompatible_cached_values(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d, "fixture.jsonl")
+            path.write_text("synthetic\n")
+            manager = FileWatchManager()
+            self.assertEqual(manager.read_tail_cached(str(path), lambda lines: lines[-1],
+                                                       reader_key="title"), "synthetic")
+            self.assertEqual(manager.read_tail_cached(str(path), lambda lines: len(lines),
+                                                       reader_key="count"), 1)
+            self.assertEqual(manager.read_tail_cached(str(path), lambda lines: "unexpected",
+                                                       reader_key="title"), "synthetic")
+
     def test_concurrent_tail_reader_reuses_completed_value(self):
         with tempfile.TemporaryDirectory() as d:
             path = Path(d, "fixture.jsonl")

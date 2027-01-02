@@ -373,8 +373,9 @@ class FileWatchManager:
                 return state.records
 
     def read_tail_cached(self, path: str, reader: Callable[[list[str]], object], size: int = 131072,
-                         retention_days: int | None = None):
-        key = (os.path.abspath(path), f"tail:{size}")
+                         retention_days: int | None = None, *, reader_key: str = ""):
+        # Readers may interpret the same tail bytes differently.
+        key = (os.path.abspath(path), f"tail:{size}:{reader_key}" if reader_key else f"tail:{size}")
         with self._lock:
             state = self._jsonl.setdefault(key, _Jsonl())
             state.retention_days = retention_days
