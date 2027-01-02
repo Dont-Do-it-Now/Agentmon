@@ -5,10 +5,12 @@ from __future__ import annotations
 import io
 import os
 import platform
-from datetime import datetime, timezone
+from datetime import datetime
 from functools import lru_cache
 
 from PIL import Image, ImageDraw, ImageFont
+
+from agents.base import aware_reset, display_used_percent, remaining_seconds
 
 W, H = 458, 196
 
@@ -43,9 +45,9 @@ def _bar(d: ImageDraw.ImageDraw, x0: int, y0: int, x1: int, y1: int,
 
 
 def _until(dt: datetime | None) -> str:
-    if not dt:
+    sec = remaining_seconds(dt)
+    if sec is None:
         return ""
-    sec = (dt - datetime.now(timezone.utc)).total_seconds()
     if sec <= 0:
         return "리셋됨"
     h, rem = divmod(int(sec), 3600)
@@ -55,9 +57,9 @@ def _until(dt: datetime | None) -> str:
 
 def _until_ko(dt: datetime | None) -> str:
     """초기화까지 남은 시간."""
-    if not dt:
+    sec = remaining_seconds(dt)
+    if sec is None:
         return ""
-    sec = (dt - datetime.now(timezone.utc)).total_seconds()
     if sec <= 0:
         return "초기화됨"
     h, rem = divmod(int(sec), 3600)
@@ -67,9 +69,12 @@ def _until_ko(dt: datetime | None) -> str:
 
 def _reset_time_ko(dt: datetime | None) -> str:
     """현지 시간 기준 초기화 시각."""
-    if not dt:
+    if not aware_reset(dt):
         return ""
-    return dt.astimezone().strftime("초기화 %H시 %M분")
+    try:
+        return dt.astimezone().strftime("초기화 %H시 %M분")
+    except (ValueError, OverflowError, TypeError, OSError):
+        return ""
 
 
 def _draw_quota_icon(d: ImageDraw.ImageDraw, cx: int, cy: int, color: str) -> None:
@@ -103,7 +108,7 @@ def render_usage_panel_wide(rows: list[tuple]) -> bytes:
         d.text((12, cy), name, font=_f(17, bold=True), fill=color, anchor="lm")
 
         # 가장 짧은 창(5H)만 크게: 남은 % / 바 / 초기화까지 남은 시간 (주간은 하단 타일에 있다)
-        known = [l for l in limits if l.window.used_percent is not None]
+        known = [l for l in limits if display_used_percent(l.window) is not None]
         lim = min(known, key=lambda l: l.hours) if known else None
         if lim is None:
             alt = next((l.alt for l in limits if l.alt), "") or "▶ 실행 필요"
@@ -115,13 +120,13 @@ def render_usage_panel_wide(rows: list[tuple]) -> bytes:
             else:
                 d.text((NW + 6, cy), alt, font=_f(20, bold=True), fill="#565f89", anchor="lm")
             continue
-        left = 100 - lim.window.used_percent
+        left = 100 - display_used_percent(lim.window)
         has_model_values = model_windows and any(
-            w.used_percent is not None for w in model_windows)
+            display_used_percent(w) is not None for w in model_windows)
         if has_model_values:
-            values = [(label, 100 - w.used_percent)
+            values = [(label, 100 - display_used_percent(w))
                       for label, w in (("G", model_windows[0]), ("C", model_windows[1]))
-                      if w.used_percent is not None]
+                      if display_used_percent(w) is not None]
             for line, (label, value) in enumerate(values[:2]):
                 y = cy - 11 + line * 22
                 d.text((NW - 22, y), label, font=_f(15),

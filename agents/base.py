@@ -67,6 +67,12 @@ class Window:
     resets_at: datetime | None = None
 
 
+def display_used_percent(window: Window) -> float | int | None:
+    """A renderable measurement, without treating invalid data as usage."""
+    value = window.used_percent
+    return value if type(value) in (int, float) and 0 <= value <= 100 else None
+
+
 @dataclass
 class Limit:
     """한도 창 하나 (패널의 바 하나)."""
@@ -249,10 +255,31 @@ def parse_cached(path: str, parser) -> list:
     return recs
 
 
+def aware_reset(dt: datetime | None) -> bool:
+    if not isinstance(dt, datetime) or dt.tzinfo is None:
+        return False
+    try:
+        return dt.utcoffset() is not None
+    except (ValueError, OverflowError, TypeError, OSError):
+        return False
+
+
+def remaining_seconds(dt: datetime | None, now: datetime | None = None) -> float | None:
+    if not aware_reset(dt):
+        return None
+    now = datetime.now(timezone.utc) if now is None else now
+    if not aware_reset(now):
+        return None
+    try:
+        return (dt - now).total_seconds()
+    except (ValueError, OverflowError, TypeError, OSError):
+        return None
+
+
 def until(dt: datetime | None, now: datetime | None = None) -> str:
-    if not dt:
+    sec = remaining_seconds(dt, now)
+    if sec is None:
         return "-"
-    sec = (dt - (now or datetime.now(timezone.utc))).total_seconds()
     if sec <= 0:
         return "리셋됨"
     d, rem = divmod(int(sec), 86400)

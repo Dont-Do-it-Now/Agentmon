@@ -23,7 +23,7 @@ import urllib.request
 from dataclasses import dataclass, field
 from urllib.parse import unquote, urlparse
 
-from .base import (HOME, AgentSession, Limit, Window, format_model_effort, iso, project_name,
+from .base import (HOME, AgentSession, Limit, Window, display_used_percent, format_model_effort, iso, project_name,
                    process_exists, process_name_exists, split_model_effort, window)
 from .watch import WATCH
 
@@ -422,18 +422,14 @@ class AgyUsage:
         bars = []
         for label, gemini, claude in rows:
             labels = []
+            display_values = []
             for prefix, w in (("G", gemini), ("C", claude)):
-                if w.used_percent is not None:
-                    value = _display_percent(w, show_used)
+                value = _display_percent(w, show_used)
+                if value is not None:
                     labels.append(f"{prefix}{value:.0f}")
+                    display_values.append(value)
             if not labels:
                 continue
-            known = [w for w in (gemini, claude) if w.used_percent is not None]
-            display_values = [
-                _display_percent(w, show_used)
-                for prefix, w in (("G", gemini), ("C", claude))
-                if w.used_percent is not None
-            ]
             ratio = (max(display_values) if show_used else min(display_values)) / 100
             bars.append((label, ratio, "#8aadf4", " ".join(labels)))
         return bars
@@ -442,16 +438,18 @@ class AgyUsage:
         """D200 한 칸 타일의 큰 7D 퍼센트 두 줄."""
         values = []
         for prefix, w in (("G", self.gemini_weekly), ("C", self.claude_weekly)):
-            if w.used_percent is not None:
-                value = _display_percent(w, show_used)
+            value = _display_percent(w, show_used)
+            if value is not None:
                 values.append(f"{prefix} {value:.0f}%")
         return "\n".join(values)
 
 
-def _display_percent(w: Window, show_used: bool) -> float:
+def _display_percent(w: Window, show_used: bool) -> float | None:
     """AGY 타일의 남음/사용 표시를 공통으로 변환한다."""
-    value = w.used_percent if show_used else 100 - w.used_percent
-    return max(0.0, min(100.0, value))
+    value = display_used_percent(w)
+    if value is None:
+        return None
+    return value if show_used else 100 - value
 
 
 def _has_oauth_creds() -> bool:

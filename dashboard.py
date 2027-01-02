@@ -33,7 +33,7 @@ from d200 import SMALL_BACKGROUND, WRITE_STALL_SEC, Button, D200, InputEvent
 from agents import (AGENT_COLOR, AGENT_LABEL, AGENTS, MODULES, AgentSession, Limit,
                     Window, merge_sessions, until)
 from agents import herdr as _herdr
-from agents.base import LOOKBACK_DAYS
+from agents.base import LOOKBACK_DAYS, display_used_percent
 from agents.metrics import METRICS
 from panel import render_usage_panel_wide
 from aquarium import Aquarium
@@ -213,7 +213,7 @@ def _focus(s: AgentSession) -> None:
 
 def _limits(u) -> list:
     """사용률이 있거나, 대체 텍스트(alt)가 있는 한도만."""
-    return [l for l in (u.limits if u else []) if l.window.used_percent is not None or l.alt]
+    return [l for l in (u.limits if u else []) if display_used_percent(l.window) is not None or l.alt]
 
 
 def _agent_model(mod) -> str:
@@ -600,15 +600,15 @@ class Dashboard:
                 continue
             bars = [
                 (l.short or l.label,
-                 None if l.window.used_percent is None else
-                 (l.window.used_percent if show_used else 100 - l.window.used_percent) / 100,
+                 None if display_used_percent(l.window) is None else
+                 (display_used_percent(l.window) if show_used else 100 - display_used_percent(l.window)) / 100,
                  m.COLOR,
-                 until(l.window.resets_at) if l.window.used_percent is not None else l.alt)
+                 until(l.window.resets_at) if display_used_percent(l.window) is not None else l.alt)
                 for l in _limits(u)
             ]
             if bars:
                 ls = _limits(u)
-                known = [l for l in ls if l.window.used_percent is not None]
+                known = [l for l in ls if display_used_percent(l.window) is not None]
                 if not known:
                     alt = next((l.alt for l in ls if l.alt), "") or "데이터 없음"
                     body[idx] = Button(header=m.SHORT, title="—", sub=alt,
@@ -619,7 +619,7 @@ class Dashboard:
                     ls = known
                     bars = [
                         (l.short or l.label,
-                         (l.window.used_percent if show_used else 100 - l.window.used_percent) / 100,
+                         (display_used_percent(l.window) if show_used else 100 - display_used_percent(l.window)) / 100,
                          m.COLOR,
                          until(l.window.resets_at))
                         for l in ls

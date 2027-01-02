@@ -28,6 +28,66 @@ class _Draw:
 
 
 class RenderHotpathTests(unittest.TestCase):
+    def test_local_usage_tile_ignores_bad_measurement_but_retains_valid_other_window(self):
+        from types import SimpleNamespace
+        from datetime import datetime
+        from agents.base import Limit, Window
+        module = SimpleNamespace(KEY="fixture", SHORT="FIX", COLOR="#ffffff", BG="#000000")
+        for invalid in (float("nan"), float("inf"), -1, 101, True, "bad", [], 10**1000):
+            with self.subTest(invalid=type(invalid).__name__):
+                usage=SimpleNamespace(limits=[Limit("5H", Window(invalid, None), 5),
+                                              Limit("7D", Window(30, datetime(2026, 1, 1)), 168)])
+                fixture=SimpleNamespace(usages={module.KEY:usage}, models={})
+                tile=dashboard.Dashboard._limit_buttons(fixture,[module],False)[dashboard.LIMIT_BUTTONS[0]]
+                self.assertEqual(tile.title,"70%")
+                self.assertEqual(tile.bars,[("7D",.7,module.COLOR,"-")])
+                self.assertIs(usage.limits[0].window.used_percent,invalid)
+
+    def test_local_usage_panel_does_not_hide_valid_window_or_invent_reset_timezone(self):
+        from datetime import datetime
+        from agents.base import Limit, Window
+        draw = _Draw()
+        draw.line = draw.rounded_rectangle = draw.ellipse = lambda *args, **kwargs: None
+        rows = [("fixture","#ffffff","#000000",
+                 [Limit("5H", Window(float("nan"), None), 5),
+                  Limit("7D", Window(30, datetime(2026, 1, 1)), 168)],
+                 (Window(101,None),Window(True,None)))]
+        with patch.object(panel, "_f", side_effect=lambda size, bold=False: _Font(size)), \
+             patch.object(panel.ImageDraw, "Draw", return_value=draw):
+            panel.render_usage_panel_wide(rows)
+        labels=[text for _,text,_ in draw.rendered]
+        self.assertIn("70%",labels)
+        self.assertIn("남은 시간 -", labels)
+        self.assertFalse(any("nan" in t.lower() or "-1%" in t or "99%" in t for t in labels))
+        self.assertFalse(any(t.startswith("초기화 ") for t in labels))
+
+    def test_local_model_family_titles_keep_only_valid_independent_measurements(self):
+        from agents.antigravity import AgyUsage
+        from agents.base import Window
+        usage=AgyUsage(gemini_five_hour=Window(float("nan")),claude_five_hour=Window(0),
+                       gemini_weekly=Window(120),claude_weekly=Window(25.0))
+        self.assertEqual(usage.deck_weekly_title(False),"C 75%")
+        self.assertEqual(usage.deck_weekly_title(True),"C 25%")
+        self.assertEqual(usage.deck_bars(False),[("5H",1.0,"#8aadf4","C100"),("7D",.75,"#8aadf4","C75")])
+        self.assertEqual(usage.deck_bars(True),[("5H",0.0,"#8aadf4","C0"),("7D",.25,"#8aadf4","C25")])
+        self.assertEqual(usage.gemini_weekly.used_percent,120)
+
+    def test_reset_labels_reject_naive_or_malformed_values_and_keep_valid_times(self):
+        from datetime import datetime, timezone, timedelta
+        from agents.base import until
+        now=datetime(2026,1,1,tzinfo=timezone.utc)
+        for invalid in (datetime(2026,1,1), "bad", 123, {}, True):
+            with self.subTest(invalid=type(invalid).__name__):
+                self.assertEqual(until(invalid,now), "-")
+                self.assertEqual(panel._until(invalid), "")
+                self.assertEqual(panel._until_ko(invalid), "")
+                self.assertEqual(panel._reset_time_ko(invalid), "")
+        reset=now+timedelta(hours=2,minutes=3)
+        self.assertEqual(until(reset,now),"2h03m")
+        self.assertEqual(until(now,now),"리셋됨")
+        self.assertEqual(panel._reset_time_ko(reset),reset.astimezone().strftime("초기화 %H시 %M분"))
+        self.assertEqual(until(reset,datetime(2026,1,1)),"-")
+
     def test_title_never_measures_font_sizes_below_visible_minimum(self):
         draw = _Draw()
         btn = d200.Button(title="synthetic long title", footer="DONE")
