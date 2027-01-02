@@ -26,12 +26,16 @@ def _f(size: int, bold: bool = False) -> ImageFont.FreeTypeFont:
     return ImageFont.truetype(_BOLD if bold else _REG, size)
 
 
-def _bar(d: ImageDraw.ImageDraw, x0: int, y0: int, x1: int, y1: int,
-         ratio: float | None, color: str, track: str) -> None:
+@lru_cache(maxsize=128)
+def _bar_palette(color: str, track: str) -> tuple[int, int, int]:
     bg_rgb = tuple(int(track[i:i + 2], 16) for i in (1, 3, 5))
     color_rgb = tuple(int(color[i:i + 2], 16) for i in (1, 3, 5))
-    tinted_track = tuple(round(bg * 0.65 + fg * 0.35) for bg, fg in zip(bg_rgb, color_rgb))
-    d.rounded_rectangle((x0, y0, x1, y1), 5, fill=tinted_track)
+    return tuple(round(bg * 0.65 + fg * 0.35) for bg, fg in zip(bg_rgb, color_rgb))
+
+
+def _bar(d: ImageDraw.ImageDraw, x0: int, y0: int, x1: int, y1: int,
+         ratio: float | None, color: str, track: str) -> None:
+    d.rounded_rectangle((x0, y0, x1, y1), 5, fill=_bar_palette(color, track))
     if ratio and ratio > 0:
         w = int((x1 - x0) * min(1.0, ratio))
         if w > 0:
